@@ -130,7 +130,7 @@ config MACH_TINY210
 	bool "Tiny 210"
 	select CPU_S5PV210
 	select S3C_SDRAM_INIT
-	
+
 config MACH_MINI210S
 	bool "FriendlyARM Mini210s"
 	select CPU_S5PV210
@@ -138,6 +138,16 @@ config MACH_MINI210S
 	select S3C_SDRAM_INIT
 
 endchoice
+
+config MINI210S_SUPERBOOT_NAND_HANDOFF
+	bool "Mini210s Superboot NAND handoff profile (test only)"
+	depends on MACH_MINI210S && NAND_S5PV210
+	help
+	  Apply the NAND controller and MP0 pin configuration observed at the
+	  Superboot-to-zImage handoff immediately before transferring control to
+	  an application or Linux. This is an experimental comparison profile;
+	  it deliberately reproduces Superboot's MLCFlash bit value and must not
+	  be treated as the recommended production configuration.
 
 endif
 

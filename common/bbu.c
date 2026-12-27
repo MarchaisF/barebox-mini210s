@@ -100,7 +100,7 @@ int bbu_confirm(struct bbu_data *data)
 		return 0;
 
 	if (data->imagefile)
-		printf("update barebox from %s using handler %s to %s (y/n)?\n",
+		printf("update from %s using handler %s to %s (y/n)?\n",
 			data->imagefile, data->handler_name,
 			data->devicefile);
 	else
@@ -110,7 +110,7 @@ int bbu_confirm(struct bbu_data *data)
 	key = read_key();
 
 	if (key == 'y') {
-		printf("updating barebox...\n");
+		printf("updating...\n");
 		return 0;
 	}
 

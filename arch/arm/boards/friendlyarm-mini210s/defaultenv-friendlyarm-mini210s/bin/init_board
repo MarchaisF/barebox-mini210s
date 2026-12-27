@@ -1,9 +1,9 @@
 #!/bin/sh
 
 if [ -e /dev/nand0 ]; then
-	addpart /dev/nand0 "5M@0x600000(kernel)"
+	addpart /dev/nand0 "10M@0x400000(kernel),2M@0xe00000(dtb),-@0x1000000(rootfs)"
 	if [ $? != 0 ]; then
-		echo "Could not create the NAND kernel partition"
+		echo "Could not create the NAND partition map"
 	elif [ ! -e /dev/nand0.kernel.bb ]; then
 		nand -a /dev/nand0.kernel
 		if [ $? != 0 ]; then

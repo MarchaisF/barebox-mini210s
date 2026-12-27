@@ -158,8 +158,12 @@ endif
 
 KBUILD_BINARY := barebox.bin
 
+ifeq ($(CONFIG_MACH_MINI210S),y)
+S5P_IMAGE_SIZE := 16384
+endif
+
 barebox.s5p: $(KBUILD_BINARY)
-	$(Q)scripts/s5p_cksum $< barebox.s5p
+	$(Q)scripts/s5p_cksum $< barebox.s5p $(S5P_IMAGE_SIZE)
 
 ifeq ($(CONFIG_ARCH_S5PCxx),y)
 KBUILD_IMAGE := barebox.s5p

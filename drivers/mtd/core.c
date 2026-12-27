@@ -720,8 +720,14 @@ int add_mtd_device(struct mtd_info *mtd, const char *devname, int device_id)
 		list_add_sort(&mtd->partitions_entry, &mtd->parent->partitions, mtd_part_compare);
 	}
 
-	if (mtd_can_have_bb(mtd))
+	if (mtd_can_have_bb(mtd) && !mtd->no_auto_bb) {
 		mtd->cdev_bb = mtd_add_bb(mtd, NULL);
+		if (IS_ERR(mtd->cdev_bb)) {
+			dev_warn(&mtd->dev, "cannot create bad-block device: %ld\n",
+				 PTR_ERR(mtd->cdev_bb));
+			mtd->cdev_bb = NULL;
+		}
+	}
 
 	if (!mtd->parent) {
 		struct device_node *np = mtd_get_of_node(mtd);

@@ -5,9 +5,10 @@ ip=none
 kernel_loc=nand
 rootfs_loc=nand
 oftree_loc=
+kernel_format=zimage
 kernelimage=zImage-mini210s
-rootfs_type=yaffs2
-rootfsimage=root-mini210s.yaffs2
+rootfs_type=ubifs
+rootfsimage=root-mini210s.ubifs
 kernel_part=disk0.2
 rootfs_part_linux_dev=mmcblk0p4
 

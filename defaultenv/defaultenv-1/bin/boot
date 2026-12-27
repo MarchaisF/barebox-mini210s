@@ -138,8 +138,14 @@ fi
 
 echo "booting kernel from $kdev"
 
-#try to execute the file
-# it does not work as example for /dev as the file is not executable
-$kdev $bootm_opt
-# fall back on bootm
-bootm $bootm_opt $kdev
+if [ x$kernel_format = xzimage ]; then
+	if [ x$odev != x ]; then
+		echo "error: zImage boot path does not support an external oftree"
+		exit 1
+	fi
+	bootz $kdev
+else
+	# Try to execute the file, then fall back on bootm.
+	$kdev $bootm_opt
+	bootm $bootm_opt $kdev
+fi

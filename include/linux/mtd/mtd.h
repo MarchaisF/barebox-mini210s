@@ -350,7 +350,7 @@ struct mtd_notifier {
 	struct list_head list;
 };
 
-struct mtd_info *mtd_add_partition(struct mtd_info *mtd, off_t offset,
+struct mtd_info *mtd_add_partition(struct mtd_info *mtd, loff_t offset,
 		uint64_t size, unsigned long flags, const char *name);
 int mtd_del_partition(struct mtd_info *mtd);
 

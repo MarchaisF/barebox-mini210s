@@ -64,12 +64,13 @@ static int process(FILE *input, FILE *output, uint8_t *buf, unsigned bufsize)
 	if (! safe_fwrite(buf, bufsize, output))
 		return 4;
 	/* Copy the rest of file */
-	while (! feof(input)) {
-		rd = safe_fread(buf, bufsize, input);
-		if (! rd)
-			return 4;
+	while ((rd = fread(buf, 1, bufsize, input)) > 0) {
 		if (! safe_fwrite(buf, rd, output))
 			return 4;
+	}
+	if (ferror(input)) {
+		fprintf(stderr, "Error reading file: %s\n", strerror(errno));
+		return 4;
 	}
 	return 0;
 }

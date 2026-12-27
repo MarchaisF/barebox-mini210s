@@ -94,6 +94,15 @@ config MCI_S3C
 	  Enable this entry to add support to read and write SD cards on a
 	  Samsung S3C24xx based system.
 
+config MCI_S5PV210
+	bool "Samsung S5PV210 SD/MMC host"
+	depends on CPU_S5PV210
+	select MCI_SDHCI
+	help
+	  Enable the S5PV210 SD Host Controller v2 driver. The host uses PIO
+	  transfers and supports 1-bit and 4-bit cards. A platform device must
+	  be registered for each controller used by the board.
+
 config MCI_BCM283X
 	bool "MCI support for BCM283X"
 	depends on ARCH_BCM283X || COMPILE_TEST

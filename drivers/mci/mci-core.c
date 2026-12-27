@@ -1335,6 +1335,15 @@ static int mci_startup(struct mci *mci)
 		}
 	}
 
+	/* Set block length in legacy 1-bit mode before changing bus speed/width. */
+	if (!mci->high_capacity) {
+		err = mci_set_blocklen(mci, mci->read_bl_len);
+		if (err) {
+			dev_dbg(&mci->dev, "Setting block length failed: %d\n", err);
+			return err;
+		}
+	}
+
 	if (IS_SD(mci))
 		err = sd_change_freq(mci);
 	else
@@ -1355,9 +1364,6 @@ static int mci_startup(struct mci *mci)
 
 	if (err)
 		return err;
-
-	/* we setup the blocklength only one times for all accesses to this media  */
-	err = mci_set_blocklen(mci, mci->read_bl_len);
 
 	mci_part_add(mci, mci->capacity, 0,
 			mci->cdevname, NULL, 0, true,

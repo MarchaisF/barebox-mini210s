@@ -121,12 +121,42 @@ config NAND_S3C24XX
 	  Add support for processor's NAND device controller.
 
 config NAND_S5PV210
-	bool "Samsung S5PV210 NAND read-only driver"
+	bool "Samsung S5PV210 NAND driver (BCH40/1KiB + BCH16-tags)"
 	depends on CPU_S5PV210
+	select BCH
 	help
-	  Read-only support for the FriendlyARM Mini210s MLC NAND format,
-	  using the S5PV210 BCH16 engine and protecting against writes and
-	  erases while the existing on-flash format is being validated.
+	  Support for the FriendlyARM Mini210s MLC NAND using software
+	  BCH40/1KiB + BCH16-tags on MTD partitions (compatible with Linux
+	  UBI/UBIFS), while retaining the iROM-compatible layout for PEB 0 boot.
+
+config NAND_S5PV210_BOOT_WRITE
+	bool "S5PV210 bootloader BBU (PEB 0 iROM layout)"
+	depends on NAND_S5PV210 && BAREBOX_UPDATE
+	help
+	  Enable the BBU handler that updates PEB 0 using the Mini210s
+	  iROM-compatible boot layout (ECC8 BL1 + BL2).
+
+config NAND_S5PV210_ENV_WRITE
+	bool "S5PV210 BCH40 environment BBU (PEBs 1-3)"
+	depends on NAND_S5PV210 && BAREBOX_UPDATE && ENV_HANDLING
+	help
+	  Enable the BBU handler that writes a validated ENVFS image to the
+	  first good PEB in the reserved environment window (PEBs 1-3) using BCH40.
+
+config NAND_S5PV210_KERNEL_WRITE
+	bool "S5PV210 BCH40 kernel BBU (PEBs 4-13)"
+	depends on NAND_S5PV210 && BAREBOX_UPDATE && CMD_BOOTZ
+	help
+	  Enable the BBU handler for the Mini210s ARM zImage in PEBs 4-13
+	  using BCH40 with bad-block skipping and readback verification.
+
+config CMD_NAND_S5PV210_LLF
+	bool "S5PV210 NAND Low Level Format (LLF) command"
+	depends on NAND_S5PV210 && COMMAND_SUPPORT
+	help
+	  Enable the dedicated nand_s5pv210_llf and nand_s5pv210_markbad
+	  recovery commands (SD boot only, interactive confirmation, BCH40
+	  per-PEB qualification, --scrub and --full options).
 
 config MTD_NAND_ECC_SW_HAMMING_SMC
 	bool "NAND ECC Smart Media byte order"
