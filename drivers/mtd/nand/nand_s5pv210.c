@@ -180,6 +180,38 @@ static void s5pv210_write_forbidden(struct nand_chip *chip, const u8 *buf,
 	dev_err(host->dev, "refusing NAND data write\n");
 }
 
+static void s5pv210_read_buf(struct nand_chip *chip, u8 *buf, int len)
+{
+	struct s5pv210_nand *host = chip->priv;
+	void __iomem *nfdata = host->regs + S5PV210_NFDATA;
+
+	if (((uintptr_t)buf & 3) == 0 && len >= 4) {
+		int words = len >> 2;
+		readsl(nfdata, buf, words);
+		buf += words << 2;
+		len &= 3;
+	}
+	while (len-- > 0)
+		*buf++ = readb(nfdata);
+}
+
+static bool s5pv210_all_ff_fast(const u8 *buf, unsigned int len)
+{
+	if (((uintptr_t)buf & 3) == 0) {
+		const u32 *w = (const u32 *)buf;
+		unsigned int words = len >> 2;
+		while (words--)
+			if (*w++ != 0xffffffffU)
+				return false;
+		buf = (const u8 *)w;
+		len &= 3;
+	}
+	while (len--)
+		if (*buf++ != 0xff)
+			return false;
+	return true;
+}
+
 static void s5pv210_write_buf(struct nand_chip *chip, const u8 *buf,
 			      int length)
 {
@@ -1295,6 +1327,12 @@ static int s5pv210_read_page(struct nand_chip *chip, u8 *buf,
 	if (ret)
 		return ret;
 
+	if (s5pv210_all_ff_fast(buf, S5PV210_NAND_PAGE_SIZE) &&
+	    s5pv210_all_ff_fast(chip->oob_poi + S5PV210_NAND_META_OFFSET,
+				S5PV210_BCH40_TAG_OFFSET + S5PV210_BCH40_TAG_BYTES -
+				S5PV210_NAND_META_OFFSET))
+		return 0;
+
 	for (step = 0; step < S5PV210_NAND_PAGE_SIZE / S5PV210_BCH40_STEP; step++) {
 		ret = s5pv210_bch40_decode_step(host->bch_data,
 			buf + step * S5PV210_BCH40_STEP, S5PV210_BCH40_STEP,
@@ -1499,6 +1537,7 @@ static int s5pv210_nand_probe(struct device *dev)
 	chip->legacy.select_chip = s5pv210_select_chip;
 	chip->legacy.dev_ready = s5pv210_dev_ready;
 	chip->legacy.read_byte = s5pv210_read_byte;
+	chip->legacy.read_buf = s5pv210_read_buf;
 	chip->legacy.write_buf =
 		(IS_ENABLED(CONFIG_MTD_WRITE) ||
 		 IS_ENABLED(CONFIG_NAND_S5PV210_BOOT_WRITE) ||

@@ -94,3 +94,5 @@ $(foreach file, $(libfdt_files), \
 	$(eval CFLAGS_$(file:%.o=%.pbl.o) = -I $(srctree)/scripts/dtc/libfdt))
 
 obj-pbl-$(CONFIG_LIBFDT) += $(libfdt_files)
+
+CFLAGS_bch.o := -O2
