@@ -1,5 +1,7 @@
 # Barebox 2023.03.0 — Guide FriendlyARM Mini210s (S5PV210)
 
+*English version: [README.mini210s.en.md](./README.mini210s.en.md)*
+
 Ce dépôt contient le portage **Barebox 2023.03.0** pour la carte **FriendlyARM Mini210s** (SoC Samsung S5PV210, Cortex-A8 1 GHz, 512 Mio DDR2, NAND MLC Samsung 4 Gio `EC D7 94 7A 54 43`, Ethernet DM9000A, SD/MMC0, écran S700).
 
 > **Format ECC NAND** : les partitions hors PEB 0 utilisent un format unifié **BCH40 / 1 Kio (données) + BCH16 (tags OOB)**, compatible avec le pilote Linux `s5pv210_nand` associé, mais **incompatible avec le format propriétaire FriendlyARM/Superboot**. Le PEB 0 reste au format iROM Samsung (BL1 16 Kio ECC8 + BL2 BCH16) pour permettre le boot direct depuis la NAND.
