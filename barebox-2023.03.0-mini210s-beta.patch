@@ -1,0 +1,4181 @@
+--- a/arch/arm/boards/friendlyarm-mini210s/config.h	1970-01-01 01:00:00.000000000 +0100
++++ b/arch/arm/boards/friendlyarm-mini210s/config.h	2026-12-26 21:58:27.278276401 +0100
+@@ -0,0 +1,19 @@
++#define S5PCXX_CLOCK_REFERENCE 24000000
++
++#define set_pll(mdiv, pdiv, sdiv)	(1<<31 | mdiv<<16 | pdiv<<8 | sdiv)
++
++#define BOARD_APLL_VAL	set_pll(0x7d, 0x3, 0x1)
++#define BOARD_MPLL_VAL	set_pll(0x29b, 0xc, 0x1)
++#define BOARD_EPLL_VAL	set_pll(0x60, 0x6, 0x2)
++#define BOARD_VPLL_VAL	set_pll(0x6c, 0x6, 0x3)
++
++#define BOARD_CLK_DIV0_MASK	0xFFFFFFFF
++#define BOARD_CLK_DIV0_VAL	0x14131440
++#define BOARD_APLL_LOCKTIME	0x2cf
++
++#define S5P_DRAM_WR	3
++#define S5P_DRAM_CAS	4
++#define DMC_TIMING_AREF	0x00000618
++#define DMC_TIMING_ROW	0x2B34438A
++#define DMC_TIMING_DATA	0x24240000
++#define DMC_TIMING_PWR	0x0BDC0343
+\ No newline at end of file
+--- a/arch/arm/boards/friendlyarm-mini210s/defaultenv-friendlyarm-mini210s/bin/init_board	1970-01-01 01:00:00.000000000 +0100
++++ b/arch/arm/boards/friendlyarm-mini210s/defaultenv-friendlyarm-mini210s/bin/init_board	2026-12-26 21:58:27.284615565 +0100
+@@ -0,0 +1,13 @@
++#!/bin/sh
++
++if [ -e /dev/nand0 ]; then
++	addpart /dev/nand0 "10M@0x400000(kernel),2M@0xe00000(dtb),-@0x1000000(rootfs)"
++	if [ $? != 0 ]; then
++		echo "Could not create the NAND partition map"
++	elif [ ! -e /dev/nand0.kernel.bb ]; then
++		nand -a /dev/nand0.kernel
++		if [ $? != 0 ]; then
++			echo "Could not create /dev/nand0.kernel.bb"
++		fi
++	fi
++fi
+\ No newline at end of file
+--- a/arch/arm/boards/friendlyarm-mini210s/defaultenv-friendlyarm-mini210s/config	1970-01-01 01:00:00.000000000 +0100
++++ b/arch/arm/boards/friendlyarm-mini210s/defaultenv-friendlyarm-mini210s/config	2026-12-26 21:58:27.345949262 +0100
+@@ -0,0 +1,24 @@
++hostname=mini210s
++user=
++ip=none
++
++kernel_loc=nand
++rootfs_loc=nand
++oftree_loc=
++kernel_format=zimage
++kernelimage=zImage-mini210s
++rootfs_type=ubifs
++rootfsimage=root-mini210s.ubifs
++kernel_part=disk0.2
++rootfs_part_linux_dev=mmcblk0p4
++
++global.bootm.boot_atag=true
++bootargs="console=ttySAC0,115200 init=/linuxrc"
++autoboot_timeout=
++
++nand_device=s5pv210-nand
++nand_parts=
++rootfs_mtdblock_nand=4
++
++nor_parts=
++disk_parts=
+\ No newline at end of file
+--- a/arch/arm/boards/friendlyarm-mini210s/lowlevel.c	1970-01-01 01:00:00.000000000 +0100
++++ b/arch/arm/boards/friendlyarm-mini210s/lowlevel.c	2026-12-27 11:13:36.893907197 +0100
+@@ -0,0 +1,170 @@
++// SPDX-License-Identifier: GPL-2.0-only
++
++#include <config.h>
++#include <common.h>
++#include <init.h>
++#include <io.h>
++#include <linux/sizes.h>
++#include <asm/barebox-arm.h>
++#include <asm/barebox-arm-head.h>
++#include <mach/s3c-clocks.h>
++#include <mach/s3c-iomap.h>
++#include <mach/s3c-generic.h>
++#include <mach/s5pcxx-boot.h>
++
++#define IRAM_CODE_BASE		0xD0020010
++#define ARM_HEAD_TEXT_BASE	(IRAM_CODE_BASE + 0x28)
++#define ARM_HEAD_IMAGE_SIZE	(IRAM_CODE_BASE + 0x2c)
++#define GPD0CON			0xE02000A0
++#define GPD0DAT			0xE02000A4
++#define MP0_1CON		(S3C_GPIO_BASE + 0x2e0)
++#define MP0_3CON		(S3C_GPIO_BASE + 0x320)
++#define MP0_6CON		(S3C_GPIO_BASE + 0x380)
++
++#define ADDR_V210_SDMMC_BASE	0xD0037488
++#define ADDR_CopySDMMCtoMem	0xD0037F98
++
++static inline void __bare_init mini210s_buzzer_off(void)
++{
++	uint32_t value;
++
++	value = readl(GPD0DAT) & ~1;
++	writel(value, GPD0DAT);
++
++	value = readl(GPD0CON) & ~0xf;
++	value |= 1;
++	writel(value, GPD0CON);
++}
++
++static inline void __bare_init mini210s_nand_pins_init(void)
++{
++	uint32_t value;
++
++	value = readl(MP0_1CON);
++	value = (value & ~(0xf << 8)) | (0x3 << 8);
++	writel(value, MP0_1CON);
++	value = readl(MP0_3CON);
++	value = (value & ~0xfffff) | 0x22222;
++	writel(value, MP0_3CON);
++	writel(0x22222222, MP0_6CON);
++}
++
++static int __bare_init s5p_irom_load_mmc(void *dest, uint32_t start_block,
++					 uint16_t block_count)
++{
++	typedef uint32_t (*func_t)(int32_t, uint32_t, uint16_t, uint32_t *, int8_t);
++	uint32_t chbase = readl(ADDR_V210_SDMMC_BASE);
++	func_t func = (func_t)readl(ADDR_CopySDMMCtoMem);
++	int chan = (chbase - 0xEB000000) >> 20;
++
++	if (chan != 0 && chan != 2)
++		return 0;
++
++	chan = func(chan, start_block, block_count, (uint32_t *)dest, 0);
++
++	return chan ? 1 : 0;
++}
++
++static __bare_init __naked void jump_sdram(unsigned long offset)
++{
++	__asm__ __volatile__("sub lr, lr, %0;"
++			     "mov pc, lr;" : : "r"(offset));
++}
++
++static __bare_init bool load_stage2(void *dest, size_t size)
++{
++	enum bootsource source;
++	const void *first_stage = (const void *)(IRAM_CODE_BASE - 16);
++	size_t first_stage_size = readl(first_stage);
++
++	s5pcxx_irom_get_bootsource(&source, NULL, NULL, NULL);
++	if (source == BOOTSOURCE_NAND) {
++		mini210s_nand_pins_init();
++		return s5pcxx_nand_boot_load(dest, size, first_stage,
++					     first_stage_size);
++	}
++	if (source != BOOTSOURCE_MMC)
++		return false;
++
++	return s5p_irom_load_mmc(dest, 1, (size + 511) / 512);
++}
++
++static void __bare_init mini210s_init_dram_ddr2(void)
++{
++	void __iomem *dmc0 = IOMEM(S5P_DMC0_BASE);
++	uint32_t lock;
++	int i;
++
++	/* PHY DLL init and coarse lock (exact Mini210s 512 MiB DDR2 sequence) */
++	writel(0x00101008, dmc0 + 0x18);
++	writel(0x00000086, dmc0 + 0x1c);
++	writel(0x0010100a, dmc0 + 0x18);
++	writel(0x0010100b, dmc0 + 0x18);
++	do {
++		lock = readl(dmc0 + 0x40);
++	} while ((lock & 0x7) != 0x7);
++	lock = ((lock & 0x3fc0) << 18) | 0x0010100b;
++	writel(lock, dmc0 + 0x18);
++
++	writel(0x0fff20d0, dmc0 + 0x00);	/* CONCONTROL (aref off) */
++	writel(0x00202400, dmc0 + 0x04);	/* MEMCONTROL: 1 chip, 32-bit DDR2 */
++	writel(0x20e01323, dmc0 + 0x08);	/* MEMCONFIG0: 512 MiB @ 0x20000000, interleaved */
++	writel(0x30f01313, dmc0 + 0x0c);	/* MEMCONFIG1 */
++	writel(0xff000000, dmc0 + 0x14);	/* PRECHCONFIG */
++	writel(0x00000618, dmc0 + 0x30);	/* TIMINGAREF */
++	writel(0x1a233309, dmc0 + 0x34);	/* TIMINGROW */
++	writel(0x23240304, dmc0 + 0x38);	/* TIMINGDATA (WL=3, RL=4, CL=4) */
++	writel(0x09c80232, dmc0 + 0x3c);	/* TIMINGPOWER */
++
++	/* JEDEC DDR2 init commands */
++	writel(0x07000000, dmc0 + 0x10);	/* NOP */
++	for (i = 0; i < 0x20000; i++)
++		barrier();
++	writel(0x01000000, dmc0 + 0x10);	/* PALL */
++	writel(0x00020000, dmc0 + 0x10);	/* EMRS2 */
++	writel(0x00030000, dmc0 + 0x10);	/* EMRS3 */
++	writel(0x00010002, dmc0 + 0x10);	/* EMRS1: DQS# enabled, reduced drive */
++	writel(0x00000742, dmc0 + 0x10);	/* MRS: WR=4, DLL reset, CL=4, BL=4 */
++	writel(0x01000000, dmc0 + 0x10);	/* PALL */
++	writel(0x05000000, dmc0 + 0x10);	/* REFA */
++	writel(0x05000000, dmc0 + 0x10);	/* REFA */
++	writel(0x00000642, dmc0 + 0x10);	/* MRS: WR=4, CL=4, BL=4 */
++	for (i = 0; i < 200; i++)
++		barrier();
++	writel(0x00010382, dmc0 + 0x10);	/* EMRS1: OCD defaults */
++	writel(0x00010002, dmc0 + 0x10);	/* EMRS1: OCD exit */
++
++	writel(0x0fff20f0, dmc0 + 0x00);	/* CONCONTROL: rd_fetch=2, aref_en=1 */
++	writel(0xffff00ff, dmc0 + 0x28);	/* PWRDNCONFIG */
++	writel(0x00202400, dmc0 + 0x04);	/* MEMCONTROL */
++}
++
++void __bare_init barebox_arm_reset_vector(uint32_t r0, uint32_t r1, uint32_t r2)
++{
++	uint32_t image_base, image_size;
++
++	mini210s_buzzer_off();
++	arm_cpu_lowlevel_init();
++
++#ifdef CONFIG_S3C_PLL_INIT
++	s5p_init_pll();
++#endif
++
++	if (get_pc() < IRAM_CODE_BASE)
++		goto boot;
++
++	mini210s_init_dram_ddr2();
++
++	image_base = readl(ARM_HEAD_TEXT_BASE);
++	image_size = readl(ARM_HEAD_IMAGE_SIZE);
++
++	if (!load_stage2((void *)(image_base - 16), image_size + 16)) {
++		while (1)
++			;
++	}
++
++	jump_sdram(IRAM_CODE_BASE - image_base);
++
++boot:
++	barebox_arm_entry(S3C_SDRAM_BASE, SZ_512M, NULL);
++}
+\ No newline at end of file
+--- a/arch/arm/boards/friendlyarm-mini210s/Makefile	1970-01-01 01:00:00.000000000 +0100
++++ b/arch/arm/boards/friendlyarm-mini210s/Makefile	2026-12-26 21:58:27.274046531 +0100
+@@ -0,0 +1,3 @@
++obj-y += mini210s.o
++lwl-y += lowlevel.o
++bbenv-$(CONFIG_DEFAULT_ENVIRONMENT_GENERIC) += defaultenv-friendlyarm-mini210s
+\ No newline at end of file
+--- a/arch/arm/boards/friendlyarm-mini210s/mini210s.c	1970-01-01 01:00:00.000000000 +0100
++++ b/arch/arm/boards/friendlyarm-mini210s/mini210s.c	2026-12-27 11:13:36.895225212 +0100
+@@ -0,0 +1,190 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <common.h>
++#include <driver.h>
++#include <init.h>
++#include <linux/sizes.h>
++#include <generated/mach-types.h>
++#include <gpio.h>
++#include <led.h>
++#include <io.h>
++#include <envfs.h>
++#include <nand.h>
++#include <platform_data/eth-dm9000.h>
++#include <asm/armlinux.h>
++#include <mach/iomux.h>
++#include <mach/s3c-iomap.h>
++#include <mach/s3c-generic.h>
++
++#define S5P_SROM_BW		0xE8000000
++#define S5P_SROM_BC1		0xE8000008
++#define S5P_MP0_1CON		(S3C_GPIO_BASE + 0x2e0)
++#define S5P_MP0_1PUD		(S3C_GPIO_BASE + 0x2e8)
++#define S5P_MP0_1DRV		(S3C_GPIO_BASE + 0x2ec)
++#define S5P_MP0_3CON		(S3C_GPIO_BASE + 0x320)
++#define S5P_MP0_3PUD		(S3C_GPIO_BASE + 0x328)
++#define S5P_MP0_3DRV		(S3C_GPIO_BASE + 0x32c)
++#define S5P_MP0_6CON		(S3C_GPIO_BASE + 0x380)
++#define S5P_MP0_6PUD		(S3C_GPIO_BASE + 0x388)
++#define S5P_MP0_6DRV		(S3C_GPIO_BASE + 0x38c)
++#define S5P_UART_UFCON		0x08
++#define S5P_UART_UFCON_FIFOMODE	(1 << 0)
++#define S5P_NAND_NFCONF		(S3C_NAND_BASE + 0x00)
++#define S5P_NAND_NFCONT		(S3C_NAND_BASE + 0x04)
++
++#define MINI210S_SUPERBOOT_NFCONF	0x01807772
++#define MINI210S_SUPERBOOT_NFCONT	0x00c000c7
++
++static struct dm9000_platform_data mini210s_dm9000_data = {
++	.srom = 0,
++};
++
++static struct gpio_led mini210s_leds[] = {
++	{
++		.gpio = GPJ20,
++		.led = { .name = "led1" },
++	}, {
++		.gpio = GPJ21,
++		.led = { .name = "led2" },
++	}, {
++		.gpio = GPJ22,
++		.led = { .name = "led3" },
++	}, {
++		.gpio = GPJ23,
++		.led = { .name = "led4" },
++	},
++};
++
++static int mini210s_mem_init(void)
++{
++	arm_add_mem_device("ram0", S3C_SDRAM_BASE, SZ_512M);
++	return 0;
++}
++mem_initcall(mini210s_mem_init);
++
++static void mini210s_setup_dm9000(void)
++{
++	uint32_t reg;
++
++	s3c_gpio_mode(PIN(23, 1) | FUNC(2));
++	writel(5 << 16, S5P_SROM_BC1);
++
++	reg = readl(S5P_SROM_BW);
++	reg &= ~(0xf << 4);
++	reg |= 1 << 4;
++	writel(reg, S5P_SROM_BW);
++}
++
++#ifdef CONFIG_NAND_S5PV210
++static void mini210s_setup_nand_pins(void)
++{
++	u32 value;
++
++	value = readl(S5P_MP0_1CON);
++	value = (value & ~(0xf << 8)) | (0x3 << 8);
++	writel(value, S5P_MP0_1CON);
++
++	value = readl(S5P_MP0_3CON);
++	value = (value & ~0xfffff) | 0x22222;
++	writel(value, S5P_MP0_3CON);
++
++	writel(0x22222222, S5P_MP0_6CON);
++}
++
++static int mini210s_setup_nand_environment(void)
++{
++	static const struct devfs_partition partitions[] = {
++		{
++			.offset = SZ_1M,
++			.size = 3 * SZ_1M,
++			.flags = DEVFS_PARTITION_FIXED,
++			.name = "env_raw",
++			.bbname = "env0",
++		},
++		{ }
++	};
++
++
++	return devfs_create_partitions("nand0", partitions);
++}
++#endif
++
++static int mini210s_console_init(void)
++{
++	s3c_gpio_mode(GPA00_RXD0 | ENABLE_PU);
++	s3c_gpio_mode(GPA01_TXD0);
++	s3c_gpio_mode(GPA02_NCTS0 | ENABLE_PU);
++	s3c_gpio_mode(GPA03_NRTS0);
++
++	barebox_set_model("FriendlyARM Mini210s");
++	writel(0x2, IOMEM(0xe0107008)); /* DISPLAY_CONTROL: FIMD RGB bypass */
++	barebox_set_hostname("mini210s");
++
++	add_generic_device("s3c_serial", DEVICE_ID_DYNAMIC, NULL,
++			   S3C_UART1_BASE, S3C_UART1_SIZE,
++			   IORESOURCE_MEM, NULL);
++	return 0;
++}
++console_initcall(mini210s_console_init);
++
++static void mini210s_prepare_linux_handoff(void)
++{
++	u8 ufcon = readb(S3C_UART1_BASE + S5P_UART_UFCON);
++
++	writeb(ufcon & ~S5P_UART_UFCON_FIFOMODE,
++	       S3C_UART1_BASE + S5P_UART_UFCON);
++
++	if (IS_ENABLED(CONFIG_MINI210S_SUPERBOOT_NAND_HANDOFF)) {
++		writel(0x22553322, S5P_MP0_1CON);
++		writel(0x00000000, S5P_MP0_1PUD);
++		writel(0x0000aa9a, S5P_MP0_1DRV);
++		writel(0x22222222, S5P_MP0_3CON);
++		writel(0x00000000, S5P_MP0_3PUD);
++		writel(0x0000a955, S5P_MP0_3DRV);
++		writel(0x22222222, S5P_MP0_6CON);
++		writel(0x00000000, S5P_MP0_6PUD);
++		writel(0x00005555, S5P_MP0_6DRV);
++		writel(MINI210S_SUPERBOOT_NFCONF, S5P_NAND_NFCONF);
++		writel(MINI210S_SUPERBOOT_NFCONT, S5P_NAND_NFCONT);
++	}
++}
++postarchshutdown_exitcall(mini210s_prepare_linux_handoff);
++
++static int mini210s_devices_init(void)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(mini210s_leds); i++) {
++		mini210s_leds[i].active_low = 1;
++		gpio_direction_output(mini210s_leds[i].gpio,
++				      mini210s_leds[i].active_low);
++		led_gpio_register(&mini210s_leds[i]);
++	}
++	led_set_trigger(LED_TRIGGER_HEARTBEAT, &mini210s_leds[0].led);
++
++	if (IS_ENABLED(CONFIG_DEFAULT_ENVIRONMENT_GENERIC))
++		defaultenv_append_directory(defaultenv_friendlyarm_mini210s);
++
++#ifdef CONFIG_NAND_S5PV210
++	mini210s_setup_nand_pins();
++	add_generic_device("s5pv210-nand", DEVICE_ID_DYNAMIC, NULL,
++			   S3C_NAND_BASE, SZ_1M, IORESOURCE_MEM, NULL);
++	if (mini210s_setup_nand_environment())
++		pr_err("Could not create the NAND environment partition\n");
++#endif
++
++#ifdef CONFIG_MCI_S5PV210
++	add_generic_device("s5pv210-mci", 0, NULL, S5PV210_SDMMC0_BASE,
++			   SZ_1K, IORESOURCE_MEM, NULL);
++#endif
++
++#ifdef CONFIG_DRIVER_NET_DM9K
++	mini210s_setup_dm9000();
++	add_dm9000_device(0, S3C_CS1_BASE + 0x1000,
++			  S3C_CS1_BASE + 0x1000 + 0x300c,
++			  IORESOURCE_MEM_16BIT, &mini210s_dm9000_data);
++#endif
++	armlinux_set_architecture(MACH_TYPE_MINI210);
++	return 0;
++}
++device_initcall(mini210s_devices_init);
+\ No newline at end of file
+--- a/arch/arm/boards/Makefile	2026-12-26 21:58:20.839799431 +0100
++++ b/arch/arm/boards/Makefile	2026-12-26 21:58:27.186493173 +0100
+@@ -77,6 +77,7 @@
+ obj-$(CONFIG_MACH_MARVELL_ARMADA_XP_GP)		+= marvell-armada-xp-gp/
+ obj-$(CONFIG_MACH_MARVELL_ARMADA_XP_DB)		+= marvell-armada-xp-db/
+ obj-$(CONFIG_MACH_MB7707)			+= module-mb7707/
++obj-$(CONFIG_MACH_MINI210S)			+= friendlyarm-mini210s/
+ obj-$(CONFIG_MACH_MIOA701)			+= mioa701/
+ obj-$(CONFIG_MACH_MX23EVK)			+= freescale-mx23-evk/
+ obj-$(CONFIG_MACH_MX28EVK)			+= freescale-mx28-evk/
+--- a/arch/arm/configs/friendlyarm_mini210s_defconfig	1970-01-01 01:00:00.000000000 +0100
++++ b/arch/arm/configs/friendlyarm_mini210s_defconfig	2026-12-27 13:10:16.530657116 +0100
+@@ -0,0 +1,75 @@
++CONFIG_ARCH_S5PCxx=y
++CONFIG_MACH_MINI210S=y
++CONFIG_TEXT_BASE=0x23e00000
++CONFIG_MALLOC_SIZE=0x1000000
++# CONFIG_RELOCATABLE is not set
++CONFIG_S3C_PLL_INIT=y
++CONFIG_CMD_LED=y
++CONFIG_CMD_LED_TRIGGER=y
++CONFIG_LED=y
++CONFIG_LED_GPIO=y
++CONFIG_LED_TRIGGERS=y
++CONFIG_DEFAULT_ENVIRONMENT=y
++CONFIG_DEFAULT_ENVIRONMENT_GENERIC=y
++CONFIG_DEFAULT_COMPRESSION_GZIP=y
++CONFIG_CMD_EXPORT=y
++CONFIG_CMD_GO=y
++CONFIG_CMD_RESET=y
++CONFIG_CMD_DETECT=y
++CONFIG_CMD_LOADB=y
++CONFIG_CMD_LOADY=y
++CONFIG_CMD_SAVEENV=y
++CONFIG_CMD_MOUNT=y
++CONFIG_CMD_UMOUNT=y
++CONFIG_DEV_MEM=y
++CONFIG_MTD=y
++CONFIG_MTD_WRITE=y
++CONFIG_MTD_OOB_DEVICE=y
++CONFIG_MTD_RAW_DEVICE=y
++CONFIG_MTD_UBI=y
++CONFIG_NAND=y
++CONFIG_NAND_S5PV210=y
++CONFIG_BAREBOX_UPDATE=y
++CONFIG_CMD_BAREBOX_UPDATE=y
++CONFIG_NAND_S5PV210_BOOT_WRITE=y
++CONFIG_NAND_S5PV210_ENV_WRITE=y
++CONFIG_NAND_S5PV210_KERNEL_WRITE=y
++CONFIG_CMD_NAND_S5PV210_LLF=y
++CONFIG_MINI210S_SUPERBOOT_NAND_HANDOFF=y
++CONFIG_CMD_NAND=y
++CONFIG_CMD_FLASH=y
++CONFIG_CMD_UBI=y
++CONFIG_CMD_UBIFORMAT=y
++CONFIG_CMD_CRC=y
++CONFIG_CMD_PARTITION=y
++CONFIG_MCI=y
++CONFIG_MCI_S5PV210=y
++CONFIG_DISK=y
++CONFIG_DISK_WRITE=y
++CONFIG_FS_FAT=y
++CONFIG_FS_FAT_WRITE=y
++CONFIG_FS_UBIFS=y
++CONFIG_FS_UBIFS_COMPRESSION_LZO=y
++CONFIG_FS_UBIFS_COMPRESSION_ZLIB=y
++CONFIG_NET=y
++CONFIG_FS_TFTP=y
++CONFIG_CMD_BOOTM=y
++CONFIG_CMD_BOOTZ=y
++CONFIG_CMD_DHCP=y
++CONFIG_CMD_PING=y
++CONFIG_CMD_TFTP=y
++CONFIG_DRIVER_NET_DM9K=y
++CONFIG_OFTREE=y
++CONFIG_CMD_OFTREE=y
++CONFIG_BOOTM_OFTREE=y
++CONFIG_FS_FAT_LFN=y
++CONFIG_CMD_PRINTENV=y
++CONFIG_CMD_LOADENV=y
++CONFIG_CMD_DEFAULTENV=y
++CONFIG_CMD_MEMINFO=y
++CONFIG_CMD_MD5SUM=y
++CONFIG_CMD_EDIT=y
++CONFIG_CMD_UIMAGE=y
++CONFIG_MCI_STARTUP=y
++CONFIG_BOOTM_VERBOSE=y
++CONFIG_BOOTM_SHOW_TYPE=y
+--- a/arch/arm/cpu/lowlevel.S	2026-12-26 21:58:21.160821320 +0100
++++ b/arch/arm/cpu/lowlevel.S	2026-12-26 21:58:27.191919231 +0100
+@@ -14,8 +14,10 @@
+ 
+ #ifdef CONFIG_CPU_32v7
+ 	/* careful: the hyp install corrupts r0 and r1 */
++#ifndef CONFIG_MACH_MINI210S
+ 	bl	__hyp_install
+ #endif
++#endif
+ 
+ 	/* set the cpu to SVC32 mode, mask irq and fiq */
+ 	mrs	r12, cpsr
+--- a/arch/arm/mach-samsung/bbu-env-s5pv210.c	1970-01-01 01:00:00.000000000 +0100
++++ b/arch/arm/mach-samsung/bbu-env-s5pv210.c	2026-12-26 21:58:27.317267429 +0100
+@@ -0,0 +1,61 @@
++// SPDX-License-Identifier: GPL-2.0-only
++
++#include <bbu.h>
++#include <common.h>
++#include <driver.h>
++#include <envfs.h>
++#include <errno.h>
++#include <init.h>
++#include <linux/mtd/mtd.h>
++#include <linux/mtd/nand_s5pv210.h>
++#include <linux/sizes.h>
++
++static int s5pv210_env_bbu_update(struct bbu_handler *handler,
++				  struct bbu_data *data)
++{
++	struct envfs_super *super;
++	struct cdev *cdev;
++	struct mtd_info *mtd;
++	size_t payload_size, envfs_size;
++	int ret;
++
++	if (!data->image || data->len < sizeof(*super))
++		return -EINVAL;
++
++	super = (struct envfs_super *)data->image;
++	ret = envfs_check_super(super, &payload_size);
++	if (ret)
++		return ret;
++	if (payload_size > data->len - sizeof(*super))
++		return -EINVAL;
++	envfs_size = sizeof(*super) + payload_size;
++	ret = envfs_check_data(super, (const u8 *)data->image + sizeof(*super),
++			       payload_size);
++	if (ret)
++		return ret;
++
++	cdev = cdev_by_name(handler->devicefile);
++	if (!cdev)
++		return -ENODEV;
++	mtd = cdev->mtd;
++	if (!mtd || mtd->erasesize != SZ_1M || envfs_size > mtd->erasesize)
++		return -EINVAL;
++
++	ret = bbu_confirm(data);
++	if (ret)
++		return ret;
++
++	return s5pv210_nand_write_env_image(mtd, data->image, envfs_size);
++}
++
++static struct bbu_handler s5pv210_env_bbu_handler = {
++	.name = "s5pv210-env",
++	.handler = s5pv210_env_bbu_update,
++	.devicefile = "nand0",
++};
++
++static int s5pv210_env_bbu_init(void)
++{
++	return bbu_register_handler(&s5pv210_env_bbu_handler);
++}
++device_initcall(s5pv210_env_bbu_init);
+\ No newline at end of file
+--- a/arch/arm/mach-samsung/bbu-kernel-s5pv210.c	1970-01-01 01:00:00.000000000 +0100
++++ b/arch/arm/mach-samsung/bbu-kernel-s5pv210.c	2026-12-26 21:58:27.321641488 +0100
+@@ -0,0 +1,63 @@
++// SPDX-License-Identifier: GPL-2.0-only
++
++#include <bbu.h>
++#include <common.h>
++#include <driver.h>
++#include <errno.h>
++#include <init.h>
++#include <linux/mtd/mtd.h>
++#include <linux/mtd/nand_s5pv210.h>
++#include <linux/sizes.h>
++
++#define S5PV210_ZIMAGE_HEADER_SIZE 48
++#define S5PV210_ZIMAGE_MAGIC 0x016f2818
++
++static u32 s5pv210_kernel_get_le32(const u8 *data)
++{
++	return data[0] | (u32)data[1] << 8 | (u32)data[2] << 16 |
++	       (u32)data[3] << 24;
++}
++
++static int s5pv210_kernel_bbu_update(struct bbu_handler *handler,
++				     struct bbu_data *data)
++{
++	struct cdev *cdev;
++	struct mtd_info *mtd;
++	const u8 *image = data->image;
++	u32 image_end;
++	int ret;
++
++	if (!image || data->len < S5PV210_ZIMAGE_HEADER_SIZE)
++		return -EINVAL;
++	if (s5pv210_kernel_get_le32(image + 36) != S5PV210_ZIMAGE_MAGIC)
++		return -EINVAL;
++
++	image_end = s5pv210_kernel_get_le32(image + 44);
++	if (image_end != data->len)
++		return -EINVAL;
++
++	cdev = cdev_by_name(handler->devicefile);
++	if (!cdev)
++		return -ENODEV;
++	mtd = cdev->mtd;
++	if (!mtd || mtd->writesize != SZ_8K || mtd->erasesize != SZ_1M)
++		return -EINVAL;
++
++	ret = bbu_confirm(data);
++	if (ret)
++		return ret;
++
++	return s5pv210_nand_write_kernel_image(mtd, image, data->len);
++}
++
++static struct bbu_handler s5pv210_kernel_bbu_handler = {
++	.name = "s5pv210-kernel",
++	.handler = s5pv210_kernel_bbu_update,
++	.devicefile = "nand0",
++};
++
++static int s5pv210_kernel_bbu_init(void)
++{
++	return bbu_register_handler(&s5pv210_kernel_bbu_handler);
++}
++device_initcall(s5pv210_kernel_bbu_init);
+\ No newline at end of file
+--- a/arch/arm/mach-samsung/bbu-nand-s5pv210.c	1970-01-01 01:00:00.000000000 +0100
++++ b/arch/arm/mach-samsung/bbu-nand-s5pv210.c	2026-12-26 21:58:27.325349205 +0100
+@@ -0,0 +1,77 @@
++// SPDX-License-Identifier: GPL-2.0-only
++
++#include <bbu.h>
++#include <common.h>
++#include <errno.h>
++#include <init.h>
++#include <linux/mtd/mtd.h>
++#include <linux/mtd/nand_s5pv210.h>
++#include <linux/sizes.h>
++
++#define S5PV210_S5P_HEADER_SIZE	SZ_16K
++
++static u32 s5pv210_get_le32(const u8 *data)
++{
++	return data[0] | (u32)data[1] << 8 | (u32)data[2] << 16 |
++	       (u32)data[3] << 24;
++}
++
++static int s5pv210_bbu_nand_update(struct bbu_handler *handler,
++				  struct bbu_data *data)
++{
++	struct cdev *cdev;
++	struct mtd_info *mtd;
++	const u8 *image = data->image;
++	u32 checksum = 0;
++	size_t index;
++	int bad, ret;
++
++	if (!image || data->len < S5PV210_S5P_HEADER_SIZE)
++		return -EINVAL;
++	if (s5pv210_get_le32(image) != S5PV210_S5P_HEADER_SIZE ||
++	    s5pv210_get_le32(image + 4) || s5pv210_get_le32(image + 12))
++		return -EINVAL;
++	for (index = 16; index < S5PV210_S5P_HEADER_SIZE; index++)
++		checksum += image[index];
++	if (checksum != s5pv210_get_le32(image + 8))
++		return -EBADMSG;
++
++	cdev = cdev_by_name(handler->devicefile);
++	if (!cdev)
++		return -ENODEV;
++	mtd = cdev->mtd;
++	if (!mtd)
++		return -EINVAL;
++	if (mtd->writesize != SZ_8K || mtd->erasesize != SZ_1M ||
++	    data->len > mtd->erasesize - S5PV210_S5P_HEADER_SIZE) {
++		ret = -EINVAL;
++		goto put_mtd;
++	}
++
++	bad = mtd_block_isbad(mtd, 0);
++	if (bad) {
++		ret = bad < 0 ? bad : -EIO;
++		goto put_mtd;
++	}
++
++	ret = bbu_confirm(data);
++	if (ret)
++		goto put_mtd;
++
++	ret = s5pv210_nand_write_boot_image(mtd, image, data->len);
++
++put_mtd:
++	return ret;
++}
++
++static struct bbu_handler s5pv210_nand_bbu_handler = {
++	.name = "s5pv210-nand",
++	.handler = s5pv210_bbu_nand_update,
++	.devicefile = "nand0",
++};
++
++static int s5pv210_nand_bbu_init(void)
++{
++	return bbu_register_handler(&s5pv210_nand_bbu_handler);
++}
++device_initcall(s5pv210_nand_bbu_init);
+\ No newline at end of file
+--- a/arch/arm/mach-samsung/bootsource-s5pcxx.c	1970-01-01 01:00:00.000000000 +0100
++++ b/arch/arm/mach-samsung/bootsource-s5pcxx.c	2026-12-26 21:58:27.329587641 +0100
+@@ -0,0 +1,20 @@
++// SPDX-License-Identifier: GPL-2.0-only
++
++#include <common.h>
++#include <bootsource.h>
++#include <init.h>
++#include <mach/s5pcxx-boot.h>
++
++static int s5pcxx_bootsource_init(void)
++{
++	enum bootsource source;
++	int instance;
++
++	s5pcxx_irom_get_bootsource(&source, &instance, NULL, NULL);
++
++	bootsource_set_raw(source, instance);
++	pr_info("iROM boot source: %s/%d\n", bootsource_to_string(source), instance);
++
++	return 0;
++}
++core_initcall(s5pcxx_bootsource_init);
+\ No newline at end of file
+--- a/arch/arm/mach-samsung/include/mach/s5pcxx-boot.h	1970-01-01 01:00:00.000000000 +0100
++++ b/arch/arm/mach-samsung/include/mach/s5pcxx-boot.h	2026-12-26 21:58:27.335417311 +0100
+@@ -0,0 +1,71 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef __MACH_S5PCXX_BOOT_H
++#define __MACH_S5PCXX_BOOT_H
++
++#include <bootsource.h>
++#include <io.h>
++#include <linux/compiler_types.h>
++#include <linux/types.h>
++
++#define S5PCXX_OM_STAT		0xE010E100
++#define S5PCXX_IROM_SDMMC_BASE	0xD0037488
++#define S5PCXX_SDMMC0_BASE	0xEB000000
++#define S5PCXX_SDMMC2_BASE	0xED000000
++
++static __always_inline void s5pcxx_irom_get_bootsource(
++		enum bootsource *source, int *instance, u32 *om_stat,
++		u32 *sdmmc_base)
++{
++	enum bootsource om_source = BOOTSOURCE_UNKNOWN;
++	u32 om = readl(S5PCXX_OM_STAT) & 0x3f;
++	u32 base = readl(S5PCXX_IROM_SDMMC_BASE);
++
++	if (!(om & 0x30)) {
++		switch (om & 0x0e) {
++		case 0x02:
++		case 0x04:
++		case 0x06:
++			om_source = BOOTSOURCE_NAND;
++			break;
++		case 0x0c:
++		case 0x0e:
++			om_source = BOOTSOURCE_MMC;
++			break;
++		case 0x08:
++		case 0x0a:
++			om_source = BOOTSOURCE_ONENAND;
++			break;
++		}
++	}
++
++	if (source)
++		*source = om_source;
++	if (instance)
++		*instance = BOOTSOURCE_INSTANCE_UNKNOWN;
++
++	if (base == S5PCXX_SDMMC2_BASE) {
++		if (source)
++			*source = BOOTSOURCE_MMC;
++		if (instance)
++			*instance = 2;
++	} else if (base == S5PCXX_SDMMC0_BASE) {
++		if (source && om_source == BOOTSOURCE_NAND) {
++			*source = BOOTSOURCE_UNKNOWN;
++		} else if (source) {
++			*source = BOOTSOURCE_MMC;
++		}
++		if (instance && source && *source == BOOTSOURCE_MMC)
++			*instance = 0;
++	}
++
++	if (om_stat)
++		*om_stat = om;
++	if (sdmmc_base)
++		*sdmmc_base = base;
++}
++
++bool s5pcxx_nand_boot_load(void *dest, size_t total_size,
++			  const void *first_stage, size_t first_stage_size);
++
++#endif
+\ No newline at end of file
+--- a/arch/arm/mach-samsung/include/mach/s5pcxx-iomap.h	2026-12-26 21:58:21.340094677 +0100
++++ b/arch/arm/mach-samsung/include/mach/s5pcxx-iomap.h	2026-12-26 21:58:27.341395619 +0100
+@@ -23,6 +23,10 @@
+ #define S3C_UART_BASE		0xE2900000
+ #define S3C_USB_HOST_BASE	0xEC200000
+ #define S3C_NAND_BASE		0xB0E00000
++#define S5PV210_SDMMC0_BASE	0xEB000000
++#define S5PV210_SDMMC1_BASE	0xEB100000
++#define S5PV210_SDMMC2_BASE	0xEB200000
++#define S5PV210_SDMMC3_BASE	0xEB300000
+ 
+ /* external IO space */
+ #define S3C_CS0_BASE 0x80000000
+--- a/arch/arm/mach-samsung/Kconfig	2026-12-26 21:58:21.334110459 +0100
++++ b/arch/arm/mach-samsung/Kconfig	2026-12-26 21:58:27.307989124 +0100
+@@ -13,6 +13,7 @@
+ 	default 0x31fc0000 if MACH_A9M2440
+ 	default 0x31fc0000 if MACH_A9M2410
+ 	default 0x23e00000 if MACH_TINY210
++	default 0x23e00000 if MACH_MINI210S
+ 
+ config ARCH_BAREBOX_MAX_BARE_INIT_SIZE
+ 	hex
+@@ -130,8 +131,24 @@
+ 	select CPU_S5PV210
+ 	select S3C_SDRAM_INIT
+ 
++config MACH_MINI210S
++	bool "FriendlyARM Mini210s"
++	select CPU_S5PV210
++	select HAS_DM9000
++	select S3C_SDRAM_INIT
++
+ endchoice
+ 
++config MINI210S_SUPERBOOT_NAND_HANDOFF
++	bool "Mini210s Superboot NAND handoff profile (test only)"
++	depends on MACH_MINI210S && NAND_S5PV210
++	help
++	  Apply the NAND controller and MP0 pin configuration observed at the
++	  Superboot-to-zImage handoff immediately before transferring control to
++	  an application or Linux. This is an experimental comparison profile;
++	  it deliberately reproduces Superboot's MLCFlash bit value and must not
++	  be treated as the recommended production configuration.
++
+ endif
+ 
+ menu "S3C Features"
+--- a/arch/arm/mach-samsung/lowlevel-s5pcxx.c	2026-12-26 21:58:21.340571746 +0100
++++ b/arch/arm/mach-samsung/lowlevel-s5pcxx.c	2026-12-26 21:58:27.345401942 +0100
+@@ -17,11 +17,430 @@
+ 
+ #include <config.h>
+ #include <common.h>
++#include <errno.h>
+ #include <io.h>
+ #include <init.h>
++#include <linux/bitops.h>
++#include <linux/sizes.h>
+ #include <mach/s3c-iomap.h>
+ #include <mach/s3c-clocks.h>
+ #include <mach/s3c-generic.h>
++#include <mach/s5pcxx-boot.h>
++
++#define S5PCXX_NFCONF		0x00000
++#define S5PCXX_NFCONT		0x00004
++#define S5PCXX_NFCMD		0x00008
++#define S5PCXX_NFADDR		0x0000c
++#define S5PCXX_NFDATA		0x00010
++#define S5PCXX_NFSTAT		0x00028
++#define S5PCXX_NFECCCONF	0x20000
++#define S5PCXX_NFECCCONT	0x20020
++#define S5PCXX_NFECCSTAT	0x20030
++#define S5PCXX_NFECCSECSTAT	0x20040
++#define S5PCXX_NFECCERL		0x200c0
++#define S5PCXX_NFECCERP		0x200f0
++#define S5PCXX_NFCONT_ENABLE	BIT(0)
++#define S5PCXX_NFCONT_CS0	BIT(1)
++#define S5PCXX_NFCONT_CS_MASK	(BIT(1) | BIT(2) | BIT(22) | BIT(23))
++#define S5PCXX_NFCONT_ECC_LOCK	BIT(7)
++#define S5PCXX_NFCONF_ADDR_CYCLE	BIT(1)
++#define S5PCXX_NFCONF_MLC	BIT(3)
++#define S5PCXX_NFCONF_PAGE_2K	BIT(2)
++#define S5PCXX_NFCONF_EXT_ECC	(BIT(23) | BIT(24))
++#define S5PCXX_NFSTAT_READY	BIT(0)
++#define S5PCXX_NFSTAT_CLEAR	(BIT(4) | BIT(5))
++#define S5PCXX_NFECCCONT_INIT	BIT(2)
++#define S5PCXX_NFECCCONT_ENCODE	BIT(16)
++#define S5PCXX_NFECCSTAT_FREE	BIT(8)
++#define S5PCXX_NFECCSTAT_DECODE_DONE BIT(24)
++#define S5PCXX_NFECCSTAT_ENCODE_DONE BIT(25)
++#define S5PCXX_NFECCSTAT_BUSY	BIT(31)
++#define S5PCXX_NAND_CLOCK_GATE	(BIT(28) | BIT(24))
++#define S5PCXX_NAND_TIMING_MASK	0xfff0
++#define S5PCXX_NAND_TIMING_SLOW	0xfff0
++#define S5PCXX_NAND_ECC_STEP	512
++#define S5PCXX_NAND_ECC_BYTES	26
++#define S5PCXX_NAND_ECC_SLOT	28
++#define S5PCXX_NAND_ECC_OFFSET	36
++#define S5PCXX_NAND_ECC_STRENGTH 16
++#define S5PCXX_NAND_ROM_PAGES	4
++#define S5PCXX_NAND_MAX_PAGE_SIZE SZ_8K
++#define S5PCXX_NAND_MAX_OOB_SIZE 640
++
++struct s5pcxx_nand_geometry {
++    u32 page_size;
++    u32 oob_size;
++    u32 erase_size;
++    u32 pages_per_block;
++    u32 pages_per_block_shift;
++};
++
++static int __bare_init s5pcxx_nand_wait_ready(void __iomem *regs)
++{
++    unsigned int timeout;
++
++    for (timeout = 0; timeout < 1000000; timeout++) {
++        if (readl(regs + S5PCXX_NFSTAT) & S5PCXX_NFSTAT_READY)
++            return 0;
++        barrier();
++    }
++
++    return -ETIMEDOUT;
++}
++
++static int __bare_init s5pcxx_nand_read_id(void __iomem *regs, u8 *id)
++{
++    unsigned int index;
++    int ret;
++
++    writeb(0xff, regs + S5PCXX_NFCMD);
++    ret = s5pcxx_nand_wait_ready(regs);
++    if (ret)
++        return ret;
++
++    writeb(0x90, regs + S5PCXX_NFCMD);
++    writeb(0x00, regs + S5PCXX_NFADDR);
++    for (index = 0; index < 6; index++)
++        id[index] = readb(regs + S5PCXX_NFDATA);
++
++    return 0;
++}
++
++static int __bare_init s5pcxx_nand_decode_id(const u8 *id,
++                          struct s5pcxx_nand_geometry *geometry)
++{
++    u8 extid;
++    unsigned int oob_code, erase_code, page_code;
++
++    if (id[0] != 0xec || !id[5] || !(id[2] & 0x0c))
++        return -ENODEV;
++
++    if (id[0] == 0xec && id[1] == 0xd7 && id[2] == 0x94 &&
++        id[3] == 0x7a && id[4] == 0x54 && id[5] == 0x43) {
++        geometry->page_size = SZ_8K;
++        geometry->oob_size = 640;
++        geometry->erase_size = SZ_1M;
++        geometry->pages_per_block_shift = 7;
++        geometry->pages_per_block = 1U << geometry->pages_per_block_shift;
++        return 0;
++    }
++
++    extid = id[3];
++    page_code = extid & 0x03;
++    geometry->page_size = 2048 << page_code;
++    extid >>= 2;
++    oob_code = ((extid >> 2) & 0x04) | (extid & 0x03);
++    if (oob_code == 1) {
++        geometry->oob_size = 128;
++    } else if (oob_code == 2) {
++        geometry->oob_size = 218;
++    } else if (oob_code == 3) {
++        geometry->oob_size = 400;
++    } else if (oob_code == 4) {
++        geometry->oob_size = 436;
++    } else if (oob_code == 5) {
++        geometry->oob_size = 512;
++    } else if (oob_code == 6) {
++        geometry->oob_size = 640;
++    } else {
++        return -ENODEV;
++    }
++    extid >>= 2;
++    erase_code = ((extid >> 1) & 0x04) | (extid & 0x03);
++    geometry->erase_size = SZ_128K << erase_code;
++    if (geometry->page_size > S5PCXX_NAND_MAX_PAGE_SIZE ||
++        geometry->oob_size > S5PCXX_NAND_MAX_OOB_SIZE ||
++        geometry->erase_size < geometry->page_size ||
++        (geometry->erase_size & (geometry->page_size - 1)))
++        return -EOPNOTSUPP;
++
++    geometry->pages_per_block_shift = 6 + erase_code - page_code;
++    geometry->pages_per_block = 1U << geometry->pages_per_block_shift;
++    return 0;
++}
++
++static int __bare_init s5pcxx_nand_issue_read(void __iomem *regs, u32 page,
++                          u32 column)
++{
++    writeb(0x00, regs + S5PCXX_NFCMD);
++    writeb(column, regs + S5PCXX_NFADDR);
++    writeb(column >> 8, regs + S5PCXX_NFADDR);
++    writeb(page, regs + S5PCXX_NFADDR);
++    writeb(page >> 8, regs + S5PCXX_NFADDR);
++    writeb(page >> 16, regs + S5PCXX_NFADDR);
++    writeb(0x30, regs + S5PCXX_NFCMD);
++
++    return s5pcxx_nand_wait_ready(regs);
++}
++
++static int __bare_init s5pcxx_nand_read_oob(void __iomem *regs,
++                         const struct s5pcxx_nand_geometry *geometry,
++                         u32 page, u32 offset, u8 *data,
++                         unsigned int length)
++{
++    unsigned int index;
++    int ret;
++
++    if (offset + length > geometry->oob_size)
++        return -EINVAL;
++
++    ret = s5pcxx_nand_issue_read(regs, page, geometry->page_size + offset);
++    if (ret)
++        return ret;
++
++    for (index = 0; index < length; index++)
++        data[index] = readb(regs + S5PCXX_NFDATA);
++
++    return 0;
++}
++
++static bool __bare_init s5pcxx_nand_all_ff(const u8 *data,
++                       unsigned int length)
++{
++    while (length--)
++        if (*data++ != 0xff)
++            return false;
++
++    return true;
++}
++
++static int __bare_init s5pcxx_nand_read_ecc_sector(
++        void __iomem *regs, u32 page, u32 column, u8 *data,
++        const u8 *parity)
++{
++    u32 locations[8], patterns[4];
++    u32 value, status, count;
++    unsigned int index;
++    int ret;
++
++    writel(S5PCXX_NFSTAT_CLEAR, regs + S5PCXX_NFSTAT);
++    writel(S5PCXX_NFECCSTAT_DECODE_DONE | S5PCXX_NFECCSTAT_ENCODE_DONE,
++           regs + S5PCXX_NFECCSTAT);
++    writel(((S5PCXX_NAND_ECC_STEP - 1) << 16) | 5,
++           regs + S5PCXX_NFECCCONF);
++
++    value = readl(regs + S5PCXX_NFCONF) | S5PCXX_NFCONF_EXT_ECC;
++    writel(value, regs + S5PCXX_NFCONF);
++    value = readl(regs + S5PCXX_NFECCCONT) & ~S5PCXX_NFECCCONT_ENCODE;
++    writel(value | S5PCXX_NFECCCONT_INIT, regs + S5PCXX_NFECCCONT);
++    value = readl(regs + S5PCXX_NFCONT) & ~S5PCXX_NFCONT_ECC_LOCK;
++    writel(value, regs + S5PCXX_NFCONT);
++
++    ret = s5pcxx_nand_issue_read(regs, page, column);
++    if (ret)
++        return ret;
++
++    for (index = 0; index < S5PCXX_NAND_ECC_STEP; index++)
++        data[index] = readb(regs + S5PCXX_NFDATA);
++    for (index = 0; index < S5PCXX_NAND_ECC_BYTES; index++)
++        writeb(parity[index], regs + S5PCXX_NFDATA);
++
++    value = readl(regs + S5PCXX_NFCONT) | S5PCXX_NFCONT_ECC_LOCK;
++    writel(value, regs + S5PCXX_NFCONT);
++
++    for (index = 0; index < 1000000; index++) {
++        status = readl(regs + S5PCXX_NFECCSTAT);
++        if ((status & S5PCXX_NFECCSTAT_DECODE_DONE) &&
++            !(status & S5PCXX_NFECCSTAT_BUSY))
++            break;
++        barrier();
++    }
++    if (!(status & S5PCXX_NFECCSTAT_DECODE_DONE) ||
++        (status & S5PCXX_NFECCSTAT_BUSY))
++        return -ETIMEDOUT;
++
++    writel(S5PCXX_NFECCSTAT_DECODE_DONE, regs + S5PCXX_NFECCSTAT);
++    count = readl(regs + S5PCXX_NFECCSECSTAT) & 0x1f;
++    if ((status & S5PCXX_NFECCSTAT_FREE) ||
++        count > S5PCXX_NAND_ECC_STRENGTH) {
++        if (s5pcxx_nand_all_ff(data, S5PCXX_NAND_ECC_STEP) &&
++            s5pcxx_nand_all_ff(parity, S5PCXX_NAND_ECC_BYTES))
++            return 0;
++    }
++    if (count > S5PCXX_NAND_ECC_STRENGTH)
++        return -EBADMSG;
++
++    for (index = 0; index < (count + 1) / 2; index++)
++        locations[index] = readl(regs + S5PCXX_NFECCERL + index * 4);
++    for (index = 0; index < (count + 3) / 4; index++)
++        patterns[index] = readl(regs + S5PCXX_NFECCERP + index * 4);
++    for (index = 0; index < count; index++) {
++        unsigned int position;
++        u8 pattern;
++
++        position = (locations[index / 2] >> ((index % 2) * 16)) & 0x3ff;
++        pattern = patterns[index / 4] >> ((index % 4) * 8);
++        if (position < S5PCXX_NAND_ECC_STEP)
++            data[position] ^= pattern;
++    }
++
++    return count;
++}
++
++static int __bare_init s5pcxx_nand_read_page(void __iomem *regs,
++                         const struct s5pcxx_nand_geometry *geometry,
++                         u32 page, u8 *dest, u8 *sector_buffer,
++                         unsigned int length)
++{
++        u8 parity[S5PCXX_NAND_ECC_OFFSET +
++            S5PCXX_NAND_MAX_PAGE_SIZE / S5PCXX_NAND_ECC_STEP *
++            S5PCXX_NAND_ECC_SLOT];
++    unsigned int sectors, oob_length, sector, copied = 0;
++    int ret;
++
++    if (length > geometry->page_size || geometry->page_size %
++        S5PCXX_NAND_ECC_STEP)
++        return -EINVAL;
++
++    sectors = geometry->page_size / S5PCXX_NAND_ECC_STEP;
++    oob_length = S5PCXX_NAND_ECC_OFFSET +
++             sectors * S5PCXX_NAND_ECC_SLOT;
++    ret = s5pcxx_nand_read_oob(regs, geometry, page, 0, parity, oob_length);
++    if (ret)
++        return ret;
++
++    for (sector = 0; sector < sectors && copied < length; sector++) {
++        unsigned int count = min_t(unsigned int, S5PCXX_NAND_ECC_STEP,
++                       length - copied);
++        unsigned int index;
++
++        ret = s5pcxx_nand_read_ecc_sector(regs, page,
++                         sector * S5PCXX_NAND_ECC_STEP,
++                         sector_buffer,
++                         parity + S5PCXX_NAND_ECC_OFFSET +
++                         sector * S5PCXX_NAND_ECC_SLOT);
++        if (ret < 0)
++            return ret;
++        for (index = 0; index < count; index++)
++            *dest++ = sector_buffer[index];
++        copied += count;
++    }
++
++    return 0;
++}
++
++static int __bare_init s5pcxx_nand_block_bad(
++        void __iomem *regs, const struct s5pcxx_nand_geometry *geometry,
++        u32 block)
++{
++    u8 marker;
++    u32 page = block * geometry->pages_per_block;
++    unsigned int bits = 0;
++    int ret, index;
++
++    ret = s5pcxx_nand_read_oob(regs, geometry, page, 0, &marker, 1);
++    if (ret)
++        return ret;
++    for (index = 0; index < 8; index++)
++        bits += (marker >> index) & 1;
++    if (bits < 4)
++        return 1;
++
++    page += geometry->pages_per_block - 1;
++    ret = s5pcxx_nand_read_oob(regs, geometry, page, 0, &marker, 1);
++    if (ret)
++        return ret;
++    bits = 0;
++    for (index = 0; index < 8; index++)
++        bits += (marker >> index) & 1;
++
++    return bits < 4;
++}
++
++bool __bare_init s5pcxx_nand_boot_load(void *dest, size_t total_size,
++                           const void *first_stage,
++                           size_t first_stage_size)
++{
++    u8 id[6];
++    struct s5pcxx_nand_geometry geometry;
++    void __iomem *regs = (void __iomem *)S3C_NAND_BASE;
++    u32 value, page, checked_block = ~0U;
++    uintptr_t dest_start, scratch_start, ram_end;
++    u8 *page_buffer;
++    size_t remaining;
++    int ret, bad;
++    u8 *output = dest;
++    const u8 *boot = first_stage;
++    unsigned int index;
++
++    if (!dest || !first_stage || !first_stage_size ||
++        first_stage_size > total_size)
++        return false;
++
++    value = readl(S5P_CLK_GATE_IP1) | S5PCXX_NAND_CLOCK_GATE;
++    writel(value, S5P_CLK_GATE_IP1);
++    value = readl(regs + S5PCXX_NFCONF);
++    value &= ~S5PCXX_NAND_TIMING_MASK;
++    value |= S5PCXX_NAND_TIMING_SLOW | S5PCXX_NFCONF_ADDR_CYCLE |
++         S5PCXX_NFCONF_MLC | S5PCXX_NFCONF_EXT_ECC;
++    value &= ~S5PCXX_NFCONF_PAGE_2K;
++    writel(value, regs + S5PCXX_NFCONF);
++    value = readl(regs + S5PCXX_NFCONT) | S5PCXX_NFCONT_CS_MASK |
++        S5PCXX_NFCONT_ECC_LOCK | S5PCXX_NFCONT_ENABLE;
++    value &= ~S5PCXX_NFCONT_CS0;
++    writel(value, regs + S5PCXX_NFCONT);
++
++    ret = s5pcxx_nand_read_id(regs, id);
++    if (ret)
++        return false;
++    if (s5pcxx_nand_decode_id(id, &geometry))
++        return false;
++    if (first_stage_size != SZ_16K || geometry.page_size != SZ_8K ||
++        geometry.oob_size < S5PCXX_NAND_ECC_OFFSET +
++                geometry.page_size / S5PCXX_NAND_ECC_STEP *
++                S5PCXX_NAND_ECC_SLOT)
++        return false;
++
++    dest_start = (uintptr_t)dest;
++    ram_end = S3C_SDRAM_BASE + SZ_512M;
++    if (dest_start < S3C_SDRAM_BASE || dest_start > ram_end ||
++        total_size > ram_end - dest_start)
++        return false;
++
++    scratch_start = ALIGN(dest_start + total_size, geometry.page_size);
++    if (scratch_start > ram_end ||
++        geometry.page_size > ram_end - scratch_start)
++        return false;
++    page_buffer = (u8 *)scratch_start;
++
++    ret = s5pcxx_nand_block_bad(regs, &geometry, 0);
++    if (ret)
++        return false;
++    for (index = 0; index < first_stage_size; index++)
++        output[index] = boot[index];
++
++    remaining = total_size - first_stage_size;
++    page = S5PCXX_NAND_ROM_PAGES;
++    output += first_stage_size;
++    while (remaining) {
++        u32 block = page >> geometry.pages_per_block_shift;
++        unsigned int count;
++
++        if (block != checked_block) {
++            bad = s5pcxx_nand_block_bad(regs, &geometry, block);
++            if (bad < 0)
++                return false;
++            if (bad) {
++                if (!block)
++                    return false;
++                page = (block + 1) * geometry.pages_per_block;
++                continue;
++            }
++            checked_block = block;
++        }
++
++        count = min_t(size_t, geometry.page_size, remaining);
++        ret = s5pcxx_nand_read_page(regs, &geometry, page,
++                       output, page_buffer, count);
++        if (ret)
++            return false;
++        output += count;
++        remaining -= count;
++        page++;
++    }
++
++    return true;
++}
+ 
+ #ifdef CONFIG_S3C_PLL_INIT
+ void  __bare_init s5p_init_pll(void)
+--- a/arch/arm/mach-samsung/Makefile	2026-12-26 21:58:21.334173096 +0100
++++ b/arch/arm/mach-samsung/Makefile	2026-12-26 21:58:27.345569003 +0100
+@@ -1,6 +1,11 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ 
+ obj-y += s3c-timer.o generic.o
++obj-$(CONFIG_ARCH_S5PCxx) += bootsource-s5pcxx.o
++obj-$(CONFIG_NAND_S5PV210_BOOT_WRITE) += bbu-nand-s5pv210.o
++obj-$(CONFIG_NAND_S5PV210_ENV_WRITE) += bbu-env-s5pv210.o
++obj-$(CONFIG_NAND_S5PV210_KERNEL_WRITE) += bbu-kernel-s5pv210.o
++ccflags-$(CONFIG_MACH_MINI210S) += -include $(srctree)/arch/arm/boards/friendlyarm-mini210s/config.h
+ obj-$(CONFIG_RESET_SOURCE) += reset_source.o
+ obj-lowlevel-$(CONFIG_ARCH_S3C24xx) += lowlevel-s3c24x0.o
+ obj-lowlevel-$(CONFIG_ARCH_S5PCxx) += lowlevel-s5pcxx.o
+--- a/arch/arm/Makefile	2026-12-26 21:58:20.839147757 +0100
++++ b/arch/arm/Makefile	2026-12-26 21:58:27.181964746 +0100
+@@ -158,8 +158,12 @@
+ 
+ KBUILD_BINARY := barebox.bin
+ 
++ifeq ($(CONFIG_MACH_MINI210S),y)
++S5P_IMAGE_SIZE := 16384
++endif
++
+ barebox.s5p: $(KBUILD_BINARY)
+-	$(Q)scripts/s5p_cksum $< barebox.s5p
++	$(Q)scripts/s5p_cksum $< barebox.s5p $(S5P_IMAGE_SIZE)
+ 
+ ifeq ($(CONFIG_ARCH_S5PCxx),y)
+ KBUILD_IMAGE := barebox.s5p
+--- a/commands/nand.c	2026-12-26 21:58:21.513825520 +0100
++++ b/commands/nand.c	2026-12-26 21:58:27.195067466 +0100
+@@ -71,8 +71,12 @@
+ 
+ 	if (command == NAND_ADD) {
+ 		while (optind < argc) {
+-			if (dev_add_bb_dev(basename(argv[optind]), NULL))
+-				return 1;
++			ret = dev_add_bb_dev(basename(argv[optind]), NULL);
++			if (ret) {
++				printf("cannot create bad-block device for %s: %d\n",
++				       basename(argv[optind]), ret);
++				return ret;
++			}
+ 
+ 			optind++;
+ 		}
+@@ -90,7 +94,7 @@
+ 		goto out_ret;
+ 	}
+ 
+-	fd = open(argv[optind], O_RDWR);
++	fd = open(argv[optind], command == NAND_INFO ? O_RDONLY : O_RDWR);
+ 	if (fd < 0) {
+ 		perror("open");
+ 		return 1;
+@@ -129,12 +133,18 @@
+ 
+ 	if (command == NAND_INFO) {
+ 		loff_t ofs;
+-		int bad = 0;
++		int bad = 0, status;
+ 
+ 		printf("---- bad blocks ----\n");
+ 
+-		for (ofs = 0; ofs < mtdinfo.size; ofs += mtdinfo.erasesize) {
+-			if (ioctl(fd, MEMGETBADBLOCK, &ofs)) {
++		for (ofs = 0; (u64)ofs < mtdinfo.size; ofs += mtdinfo.erasesize) {
++			status = ioctl(fd, MEMGETBADBLOCK, &ofs);
++			if (status < 0) {
++				perror("MEMGETBADBLOCK");
++				ret = status;
++				goto out;
++			}
++			if (status > 0) {
+ 				printf("Block at 0x%08llx is bad\n", ofs);
+ 				bad = 1;
+ 			}
+--- a/common/bbu.c	2026-12-26 21:58:21.523557299 +0100
++++ b/common/bbu.c	2026-12-26 21:58:27.197773928 +0100
+@@ -100,7 +100,7 @@
+ 		return 0;
+ 
+ 	if (data->imagefile)
+-		printf("update barebox from %s using handler %s to %s (y/n)?\n",
++		printf("update from %s using handler %s to %s (y/n)?\n",
+ 			data->imagefile, data->handler_name,
+ 			data->devicefile);
+ 	else
+@@ -110,7 +110,7 @@
+ 	key = read_key();
+ 
+ 	if (key == 'y') {
+-		printf("updating barebox...\n");
++		printf("updating...\n");
+ 		return 0;
+ 	}
+ 
+Binary files ref/barebox-2023.03.0/defaultenv/barebox_default_env.gz and beta/barebox-2023.03.0/defaultenv/barebox_default_env.gz differ
+--- a/defaultenv/defaultenv-1/bin/boot	2026-12-26 21:58:21.561701370 +0100
++++ b/defaultenv/defaultenv-1/bin/boot	2026-12-26 21:58:27.201509237 +0100
+@@ -60,7 +60,7 @@
+ 	fi
+ fi
+ 
+-if [ x$ip = xdhcp -o ]; then
++if [ x$ip = xdhcp ]; then
+ 	bootargs="$bootargs ip=dhcp"
+ elif [ x$ip = xnone ]; then
+ 	bootargs="$bootargs ip=none"
+@@ -94,18 +94,18 @@
+ 	bootargs="$bootargs rootfstype=$rootfs_type noinitrd"
+ fi
+ 
+-if [ -n $nor_parts ]; then
++if [ -n "$nor_parts" ]; then
+ 	mtdparts="${mtdparts}physmap-flash.0:${nor_parts}"
+ fi
+ 
+-if [ -n $nand_parts ]; then
+-	if [ -n ${mtdparts} ]; then
++if [ -n "$nand_parts" ]; then
++	if [ -n "${mtdparts}" ]; then
+ 		mtdparts="${mtdparts};"
+ 	fi
+ 	mtdparts="${mtdparts}${nand_device}:${nand_parts}"
+ fi
+ 
+-if [ -n $mtdparts ]; then
++if [ -n "$mtdparts" ]; then
+ 	bootargs="${bootargs} mtdparts=${mtdparts}"
+ fi
+ 
+@@ -138,8 +138,14 @@
+ 
+ echo "booting kernel from $kdev"
+ 
+-#try to execute the file
+-# it does not work as example for /dev as the file is not executable
+-$kdev $bootm_opt
+-# fall back on bootm
+-bootm $bootm_opt $kdev
++if [ x$kernel_format = xzimage ]; then
++	if [ x$odev != x ]; then
++		echo "error: zImage boot path does not support an external oftree"
++		exit 1
++	fi
++	bootz $kdev
++else
++	# Try to execute the file, then fall back on bootm.
++	$kdev $bootm_opt
++	bootm $bootm_opt $kdev
++fi
+--- a/defaultenv/defaultenv-1/bin/init	2026-12-26 21:58:21.561795746 +0100
++++ b/defaultenv/defaultenv-1/bin/init	2026-12-26 21:58:27.205529857 +0100
+@@ -24,7 +24,7 @@
+ 
+ echo -e "\e[?25h"
+ 
+-if [ -n $autoboot_timeout ]; then
++if [ -n "$autoboot_timeout" ]; then
+ 	echo -n "Hit any key to stop autoboot: "
+ 	timeout -a $autoboot_timeout
+ 	if [ $? != 0 ]; then
+--- a/drivers/mci/Kconfig	2026-12-26 21:58:21.671549192 +0100
++++ b/drivers/mci/Kconfig	2026-12-26 21:58:27.208871362 +0100
+@@ -94,6 +94,15 @@
+ 	  Enable this entry to add support to read and write SD cards on a
+ 	  Samsung S3C24xx based system.
+ 
++config MCI_S5PV210
++	bool "Samsung S5PV210 SD/MMC host"
++	depends on CPU_S5PV210
++	select MCI_SDHCI
++	help
++	  Enable the S5PV210 SD Host Controller v2 driver. The host uses PIO
++	  transfers and supports 1-bit and 4-bit cards. A platform device must
++	  be registered for each controller used by the board.
++
+ config MCI_BCM283X
+ 	bool "MCI support for BCM283X"
+ 	depends on ARCH_BCM283X || COMPILE_TEST
+--- a/drivers/mci/Makefile	2026-12-26 21:58:21.671669546 +0100
++++ b/drivers/mci/Makefile	2026-12-26 21:58:27.211946501 +0100
+@@ -15,6 +15,7 @@
+ obj-$(CONFIG_MCI_OMAP_HSMMC)	+= omap_hsmmc.o
+ obj-$(CONFIG_MCI_PXA)		+= pxamci.o
+ obj-$(CONFIG_MCI_S3C)		+= s3c.o
++obj-$(CONFIG_MCI_S5PV210)	+= s5pv210.o
+ obj-$(CONFIG_MCI_ROCKCHIP_DWCMSHC)	+= rockchip-dwcmshc-sdhci.o
+ obj-$(CONFIG_MCI_TEGRA)		+= tegra-sdmmc.o
+ obj-$(CONFIG_MCI_SPI)		+= mci_spi.o
+--- a/drivers/mci/mci-core.c	2026-12-26 21:58:21.677659485 +0100
++++ b/drivers/mci/mci-core.c	2026-12-26 21:58:27.215424380 +0100
+@@ -1335,6 +1335,15 @@
+ 		}
+ 	}
+ 
++	/* Set block length in legacy 1-bit mode before changing bus speed/width. */
++	if (!mci->high_capacity) {
++		err = mci_set_blocklen(mci, mci->read_bl_len);
++		if (err) {
++			dev_dbg(&mci->dev, "Setting block length failed: %d\n", err);
++			return err;
++		}
++	}
++
+ 	if (IS_SD(mci))
+ 		err = sd_change_freq(mci);
+ 	else
+@@ -1356,9 +1365,6 @@
+ 	if (err)
+ 		return err;
+ 
+-	/* we setup the blocklength only one times for all accesses to this media  */
+-	err = mci_set_blocklen(mci, mci->read_bl_len);
+-
+ 	mci_part_add(mci, mci->capacity, 0,
+ 			mci->cdevname, NULL, 0, true,
+ 			MMC_BLK_DATA_AREA_MAIN);
+--- a/drivers/mci/s5pv210.c	1970-01-01 01:00:00.000000000 +0100
++++ b/drivers/mci/s5pv210.c	2026-12-26 21:58:27.219083056 +0100
+@@ -0,0 +1,295 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <clock.h>
++#include <common.h>
++#include <driver.h>
++#include <errno.h>
++#include <init.h>
++#include <linux/bitops.h>
++#include <linux/err.h>
++#include <linux/sizes.h>
++#include <mach/iomux.h>
++#include <mach/s3c-clocks.h>
++#include <mach/s3c-generic.h>
++#include <mach/s3c-iomap.h>
++#include <mci.h>
++
++#include "sdhci.h"
++
++#define S5PV210_SDMMC_CONTROL2		0x80
++#define S5PV210_SDMMC_SELBASE		GENMASK(5, 4)
++#define S5PV210_SDMMC_SELBASE_SCLK	(2 << 4)
++#define S5PV210_SDMMC_ENCLKOUTHOLD	BIT(8)
++#define S5PV210_SDMMC_CLK_SOURCE_MPLL	6
++#define S5PV210_SDMMC_CLK_DIVIDER	15
++#define S5PV210_SDMMC_MAX_CARD_CLOCK	25000000
++#define S5PV210_SDMMC_STRIDE		SZ_1M
++#define S5PV210_SDMMC_CHANNELS		4
++
++struct s5pv210_mci {
++	struct mci_host mci;
++	struct sdhci sdhci;
++	unsigned int id;
++};
++
++static inline struct s5pv210_mci *to_s5pv210_mci(struct mci_host *mci)
++{
++	return container_of(mci, struct s5pv210_mci, mci);
++}
++
++static void s5pv210_mci_setup_pins(unsigned int id)
++{
++	unsigned int group = 13 + id;
++	unsigned int pin;
++	unsigned int mode;
++
++	for (pin = 0; pin < 7; pin++) {
++		mode = PIN(group, pin) | FUNC(2);
++		if (pin == 1 || pin >= 3)
++			mode |= ENABLE_PU;
++		s3c_gpio_mode(mode);
++	}
++}
++
++static unsigned int s5pv210_mci_setup_clock(unsigned int id)
++{
++	unsigned int shift = id * 4;
++	u32 value;
++	unsigned int rate;
++
++	value = readl(S5P_CLK_SRC4);
++	value &= ~(0xf << shift);
++	value |= S5PV210_SDMMC_CLK_SOURCE_MPLL << shift;
++	writel(value, S5P_CLK_SRC4);
++
++	value = readl(S5P_CLK_DIV4);
++	value &= ~(0xf << shift);
++	value |= S5PV210_SDMMC_CLK_DIVIDER << shift;
++	writel(value, S5P_CLK_DIV4);
++
++	value = readl(S5P_CLK_GATE_IP0) | BIT(9) | BIT(16 + id);
++	writel(value, S5P_CLK_GATE_IP0);
++
++	rate = s3c_get_mpllclk() / (S5PV210_SDMMC_CLK_DIVIDER + 1);
++
++	return rate;
++}
++
++static int s5pv210_mci_init(struct mci_host *mci, struct device *dev)
++{
++	struct s5pv210_mci *host = to_s5pv210_mci(mci);
++	u32 value;
++	int ret;
++
++	ret = sdhci_reset(&host->sdhci, SDHCI_RESET_ALL);
++	if (ret)
++		return ret;
++
++	value = readl(host->sdhci.base + S5PV210_SDMMC_CONTROL2);
++	value &= ~S5PV210_SDMMC_SELBASE;
++	value |= S5PV210_SDMMC_SELBASE_SCLK | S5PV210_SDMMC_ENCLKOUTHOLD;
++	writel(value, host->sdhci.base + S5PV210_SDMMC_CONTROL2);
++
++	sdhci_write8(&host->sdhci, SDHCI_POWER_CONTROL,
++		    SDHCI_POWER_330 | SDHCI_BUS_POWER_EN);
++	udelay(400);
++
++	sdhci_write32(&host->sdhci, SDHCI_INT_STATUS, ~0);
++	sdhci_write32(&host->sdhci, SDHCI_INT_ENABLE, ~0);
++	sdhci_write32(&host->sdhci, SDHCI_SIGNAL_ENABLE, 0);
++
++	return 0;
++}
++
++static void s5pv210_mci_set_ios(struct mci_host *mci, struct mci_ios *ios)
++{
++	struct s5pv210_mci *host = to_s5pv210_mci(mci);
++	u8 value;
++
++	value = sdhci_read8(&host->sdhci, SDHCI_HOST_CONTROL);
++	value &= ~(SDHCI_CTRL_4BITBUS | SDHCI_CTRL_HISPD);
++	if (ios->bus_width == MMC_BUS_WIDTH_4)
++		value |= SDHCI_CTRL_4BITBUS;
++	if (ios->clock > 26000000)
++		value |= SDHCI_CTRL_HISPD;
++	sdhci_write8(&host->sdhci, SDHCI_HOST_CONTROL, value);
++
++	sdhci_set_clock(&host->sdhci, ios->clock, host->sdhci.max_clk);
++}
++
++static int s5pv210_mci_wait_for_done(struct s5pv210_mci *host, u32 mask,
++				     struct mci_cmd *cmd)
++{
++	u64 start = get_time_ns();
++	u32 status;
++
++	do {
++		status = sdhci_read32(&host->sdhci, SDHCI_INT_STATUS);
++		if (status & SDHCI_INT_ERROR) {
++			dev_dbg(host->mci.hw_dev,
++				"SDHCI command %u failed (status %08x)\n",
++				cmd->cmdidx, status);
++			return -EIO;
++		}
++		if ((status & mask) == mask)
++			return 0;
++	} while (!is_timeout(start, 1000 * MSECOND));
++
++	dev_dbg(host->mci.hw_dev, "SDHCI command %u timed out (mask %08x)\n",
++		cmd->cmdidx, mask);
++	return -ETIMEDOUT;
++}
++
++static int s5pv210_mci_send_cmd(struct mci_host *mci, struct mci_cmd *cmd,
++				struct mci_data *data)
++{
++	struct s5pv210_mci *host = to_s5pv210_mci(mci);
++	u32 mask, command, xfer;
++	int ret;
++
++	mask = SDHCI_CMD_INHIBIT_CMD;
++	if (cmd->cmdidx != MMC_CMD_STOP_TRANSMISSION)
++		mask |= SDHCI_CMD_INHIBIT_DATA;
++	ret = wait_on_timeout(10 * MSECOND,
++			      !(sdhci_read32(&host->sdhci,
++					     SDHCI_PRESENT_STATE) & mask));
++	if (ret)
++		return ret;
++
++	sdhci_write32(&host->sdhci, SDHCI_INT_STATUS, ~0);
++	mask = SDHCI_INT_CMD_COMPLETE;
++	if (data && data->flags == MMC_DATA_READ)
++		mask |= SDHCI_INT_DATA_AVAIL;
++	if (data && (cmd->resp_type & MMC_RSP_BUSY))
++		mask |= SDHCI_INT_XFER_COMPLETE;
++
++	sdhci_set_cmd_xfer_mode(&host->sdhci, cmd, data, false,
++				&command, &xfer);
++	sdhci_write8(&host->sdhci, SDHCI_TIMEOUT_CONTROL, 0xe);
++	if (data) {
++		sdhci_write16(&host->sdhci, SDHCI_TRANSFER_MODE, xfer);
++		sdhci_write16(&host->sdhci, SDHCI_BLOCK_SIZE,
++			      SDHCI_DMA_BOUNDARY_512K |
++			      SDHCI_TRANSFER_BLOCK_SIZE(data->blocksize));
++		sdhci_write16(&host->sdhci, SDHCI_BLOCK_COUNT, data->blocks);
++	}
++	sdhci_write32(&host->sdhci, SDHCI_ARGUMENT, cmd->cmdarg);
++	sdhci_write16(&host->sdhci, SDHCI_COMMAND, command);
++
++	ret = s5pv210_mci_wait_for_done(host, mask, cmd);
++	if (ret)
++		goto reset;
++
++	sdhci_read_response(&host->sdhci, cmd);
++	sdhci_write32(&host->sdhci, SDHCI_INT_STATUS, mask);
++	if (cmd->resp_type & MMC_RSP_BUSY) {
++		ret = wait_on_timeout(10 * SECOND,
++				      !(sdhci_read32(&host->sdhci,
++						     SDHCI_PRESENT_STATE) &
++					SDHCI_CMD_INHIBIT_DATA));
++		if (ret) {
++			dev_dbg(host->mci.hw_dev,
++				"SDHCI command %u busy timeout\n", cmd->cmdidx);
++			goto reset;
++		}
++	}
++	if (data)
++		ret = sdhci_transfer_data_pio(&host->sdhci, data);
++
++reset:
++	if (ret) {
++		sdhci_reset(&host->sdhci, SDHCI_RESET_CMD);
++		sdhci_reset(&host->sdhci, SDHCI_RESET_DATA);
++	}
++	sdhci_write32(&host->sdhci, SDHCI_INT_STATUS, ~0);
++
++	return ret;
++}
++
++static int s5pv210_mci_card_present(struct mci_host *mci)
++{
++	struct s5pv210_mci *host = to_s5pv210_mci(mci);
++
++	return !!(sdhci_read32(&host->sdhci, SDHCI_PRESENT_STATE) &
++		  SDHCI_CARD_PRESENT);
++}
++
++static int s5pv210_mci_probe(struct device *dev)
++{
++	struct resource *iores;
++	struct s5pv210_mci *host;
++	struct mci_host *mci;
++	resource_size_t offset;
++	unsigned int rate;
++	int ret;
++
++	iores = dev_request_mem_resource(dev, 0);
++	if (IS_ERR(iores))
++		return PTR_ERR(iores);
++	if (iores->start < S5PV210_SDMMC0_BASE)
++		return -EINVAL;
++
++	offset = iores->start - S5PV210_SDMMC0_BASE;
++	if (offset % S5PV210_SDMMC_STRIDE ||
++	    offset / S5PV210_SDMMC_STRIDE >= S5PV210_SDMMC_CHANNELS)
++		return -EINVAL;
++
++	host = xzalloc(sizeof(*host));
++	host->id = offset / S5PV210_SDMMC_STRIDE;
++	mci = &host->mci;
++	host->sdhci.base = IOMEM(iores->start);
++	host->sdhci.mci = mci;
++	mci->hw_dev = dev;
++
++	s5pv210_mci_setup_pins(host->id);
++	rate = s5pv210_mci_setup_clock(host->id);
++	if (!rate) {
++		ret = -EINVAL;
++		goto free_host;
++	}
++	host->sdhci.max_clk = rate;
++
++	ret = sdhci_reset(&host->sdhci, SDHCI_RESET_ALL);
++	if (ret)
++		goto free_host;
++
++	mci->host_caps = MMC_CAP_4_BIT_DATA;
++	mci->max_req_size = 512;
++	mci->disable_wp = true;
++	mci->init = s5pv210_mci_init;
++	mci->set_ios = s5pv210_mci_set_ios;
++	mci->send_cmd = s5pv210_mci_send_cmd;
++	mci->card_present = s5pv210_mci_card_present;
++
++	ret = sdhci_setup_host(&host->sdhci);
++	if (ret)
++		goto free_host;
++	mci->f_max = min_t(unsigned int, host->sdhci.max_clk,
++			   S5PV210_SDMMC_MAX_CARD_CLOCK);
++	mci->f_min = host->sdhci.max_clk / SDHCI_MAX_DIV_SPEC_200;
++	dev->priv = host;
++
++	ret = mci_register(mci);
++	if (ret)
++		goto free_host;
++
++	dev_info(dev, "S5PV210 SD/MMC host %u input %u Hz, card max %u Hz\n",
++		 host->id, host->sdhci.max_clk, mci->f_max);
++	return 0;
++
++free_host:
++	free(host);
++	return ret;
++}
++
++static const struct of_device_id s5pv210_mci_dt_ids[] = {
++	{ .compatible = "samsung,s5pv210-sdhci" },
++	{ /* sentinel */ }
++};
++
++static struct driver s5pv210_mci_driver = {
++	.name = "s5pv210-mci",
++	.probe = s5pv210_mci_probe,
++	.of_compatible = DRV_OF_COMPAT(s5pv210_mci_dt_ids),
++};
++device_platform_driver(s5pv210_mci_driver);
+\ No newline at end of file
+--- a/drivers/mtd/core.c	2026-12-26 21:58:21.692313324 +0100
++++ b/drivers/mtd/core.c	2026-12-26 21:58:27.223098707 +0100
+@@ -720,8 +720,14 @@
+ 		list_add_sort(&mtd->partitions_entry, &mtd->parent->partitions, mtd_part_compare);
+ 	}
+ 
+-	if (mtd_can_have_bb(mtd))
++	if (mtd_can_have_bb(mtd) && !mtd->no_auto_bb) {
+ 		mtd->cdev_bb = mtd_add_bb(mtd, NULL);
++		if (IS_ERR(mtd->cdev_bb)) {
++			dev_warn(&mtd->dev, "cannot create bad-block device: %ld\n",
++				 PTR_ERR(mtd->cdev_bb));
++			mtd->cdev_bb = NULL;
++		}
++	}
+ 
+ 	if (!mtd->parent) {
+ 		struct device_node *np = mtd_get_of_node(mtd);
+--- a/drivers/mtd/mtdraw.c	2026-12-26 21:58:21.695832480 +0100
++++ b/drivers/mtd/mtdraw.c	2026-12-26 21:58:27.226296495 +0100
+@@ -182,6 +182,9 @@
+ 	size_t retlen = 0, tofill;
+ 	int ret = 0;
+ 
++	if (!(mtd->flags & MTD_WRITEABLE))
++		return -EROFS;
++
+ 	numpage = mtdraw_offset_to_page(mtdraw, offset);
+ 
+ 	if (mtdraw->write_fill &&
+@@ -234,6 +237,9 @@
+ 	struct erase_info erase;
+ 	int ret;
+ 
++	if (!(mtd->flags & MTD_WRITEABLE))
++		return -EROFS;
++
+ 	offset = mtdraw_raw_to_mtd_offset(mtdraw, offset);
+ 	count = mtdraw_raw_to_mtd_offset(mtdraw, count);
+ 
+@@ -269,11 +275,11 @@
+ static ssize_t mtdraw_write(struct cdev *cdev, const void *buf, size_t count,
+ 			    loff_t offset, ulong flags)
+ {
+-	return 0;
++	return -EROFS;
+ }
+-static ssize_t mtdraw_erase(struct cdev *cdev, loff_t count, loff_t offset)
++static int mtdraw_erase(struct cdev *cdev, loff_t count, loff_t offset)
+ {
+-	return 0;
++	return -EROFS;
+ }
+ #endif
+ 
+--- a/drivers/mtd/nand/Kconfig	2026-12-26 21:58:21.696255298 +0100
++++ b/drivers/mtd/nand/Kconfig	2026-12-26 21:58:27.346032096 +0100
+@@ -120,6 +120,44 @@
+ 	help
+ 	  Add support for processor's NAND device controller.
+ 
++config NAND_S5PV210
++	bool "Samsung S5PV210 NAND driver (BCH40/1KiB + BCH16-tags)"
++	depends on CPU_S5PV210
++	select BCH
++	help
++	  Support for the FriendlyARM Mini210s MLC NAND using software
++	  BCH40/1KiB + BCH16-tags on MTD partitions (compatible with Linux
++	  UBI/UBIFS), while retaining the iROM-compatible layout for PEB 0 boot.
++
++config NAND_S5PV210_BOOT_WRITE
++	bool "S5PV210 bootloader BBU (PEB 0 iROM layout)"
++	depends on NAND_S5PV210 && BAREBOX_UPDATE
++	help
++	  Enable the BBU handler that updates PEB 0 using the Mini210s
++	  iROM-compatible boot layout (ECC8 BL1 + BL2).
++
++config NAND_S5PV210_ENV_WRITE
++	bool "S5PV210 BCH40 environment BBU (PEBs 1-3)"
++	depends on NAND_S5PV210 && BAREBOX_UPDATE && ENV_HANDLING
++	help
++	  Enable the BBU handler that writes a validated ENVFS image to the
++	  first good PEB in the reserved environment window (PEBs 1-3) using BCH40.
++
++config NAND_S5PV210_KERNEL_WRITE
++	bool "S5PV210 BCH40 kernel BBU (PEBs 4-13)"
++	depends on NAND_S5PV210 && BAREBOX_UPDATE && CMD_BOOTZ
++	help
++	  Enable the BBU handler for the Mini210s ARM zImage in PEBs 4-13
++	  using BCH40 with bad-block skipping and readback verification.
++
++config CMD_NAND_S5PV210_LLF
++	bool "S5PV210 NAND Low Level Format (LLF) command"
++	depends on NAND_S5PV210 && COMMAND_SUPPORT
++	help
++	  Enable the dedicated nand_s5pv210_llf and nand_s5pv210_markbad
++	  recovery commands (SD boot only, interactive confirmation, BCH40
++	  per-PEB qualification, --scrub and --full options).
++
+ config MTD_NAND_ECC_SW_HAMMING_SMC
+ 	bool "NAND ECC Smart Media byte order"
+ 	default n
+--- a/drivers/mtd/nand/Makefile	2026-12-26 21:58:21.696488472 +0100
++++ b/drivers/mtd/nand/Makefile	2026-12-26 21:58:27.233953650 +0100
+@@ -20,6 +20,7 @@
+ obj-$(CONFIG_NAND_ATMEL)		+= atmel/
+ obj-$(CONFIG_NAND_S3C24XX)		+= nand_s3c24xx.o
+ pbl-$(CONFIG_NAND_S3C24XX)		+= nand_s3c24xx.o
++obj-$(CONFIG_NAND_S5PV210)		+= nand_s5pv210.o
+ obj-$(CONFIG_NAND_MXS)			+= nand_mxs.o
+ obj-$(CONFIG_MTD_NAND_DENALI)		+= nand_denali.o
+ obj-$(CONFIG_MTD_NAND_DENALI_DT)	+= nand_denali_dt.o
+--- a/drivers/mtd/nand/nand-bb.c	2026-12-26 21:58:21.699810250 +0100
++++ b/drivers/mtd/nand/nand-bb.c	2026-12-26 21:58:27.238321286 +0100
+@@ -52,7 +52,10 @@
+ 		if (max <= 0)
+ 			break;
+ 
+-		if (mtd_block_isbad(bb->mtd, bb->offset)) {
++		ret = mtd_block_isbad(bb->mtd, bb->offset);
++		if (ret < 0)
++			return ret;
++		if (ret > 0) {
+ 			printf("skipping bad block at 0x%08llx\n", bb->offset);
+ 			bb->offset += bb->mtd->erasesize;
+ 			continue;
+@@ -214,9 +217,17 @@
+ static int nand_bb_calc_size(struct nand_bb *bb)
+ {
+ 	loff_t pos = 0;
++	int ret;
+ 
+ 	while (pos < bb->mtd->size) {
+-		if (!mtd_block_isbad(bb->mtd, pos))
++		ret = mtd_block_isbad(bb->mtd, pos);
++		if (ret < 0) {
++			dev_err(&bb->mtd->dev,
++				"bad-block read failed at 0x%08llx: %d\n",
++				pos, ret);
++			return ret;
++		}
++		if (!ret)
+ 			bb->cdev.size += bb->mtd->erasesize;
+ 
+ 		pos += bb->mtd->erasesize;
+@@ -229,6 +240,7 @@
+ {
+ 	struct nand_bb *bb = cdev->priv;
+ 	loff_t raw_pos = 0;
++	int ret;
+ 
+ 	/* lseek only in readonly mode */
+ 	if (bb->flags & O_ACCMODE)
+@@ -236,7 +248,10 @@
+ 	while (raw_pos < bb->mtd->size) {
+ 		off_t now = min_t(loff_t, offset, bb->mtd->erasesize);
+ 
+-		if (mtd_block_isbad(bb->mtd, raw_pos)) {
++		ret = mtd_block_isbad(bb->mtd, raw_pos);
++		if (ret < 0)
++			return ret;
++		if (ret > 0) {
+ 			raw_pos += bb->mtd->erasesize;
+ 		} else {
+ 			offset -= now;
+@@ -278,7 +293,9 @@
+ 	else
+ 		bb->cdev.name = basprintf("%s.bb", mtd->cdev.name);
+ 
+-	nand_bb_calc_size(bb);
++	ret = nand_bb_calc_size(bb);
++	if (ret)
++		goto err;
+ 	bb->cdev.ops = &nand_bb_ops;
+ 	bb->cdev.priv = bb;
+ 
+@@ -291,6 +308,7 @@
+ 	return &bb->cdev;
+ 
+ err:
++	free(bb->cdev.name);
+ 	free(bb);
+ 	return ERR_PTR(ret);
+ }
+@@ -327,7 +345,7 @@
+ 
+ 	cdev = mtd_add_bb(parent->mtd, name);
+ 
+-	return PTR_ERR(cdev);
++	return PTR_ERR_OR_ZERO(cdev);
+ }
+ 
+ int dev_remove_bb_dev(const char *name)
+--- a/drivers/mtd/nand/nand_s5pv210.c	1970-01-01 01:00:00.000000000 +0100
++++ b/drivers/mtd/nand/nand_s5pv210.c	2026-12-27 17:25:49.099796144 +0100
+@@ -0,0 +1,2017 @@
++#include <common.h>
++#include <bootsource.h>
++#include <clock.h>
++#include <command.h>
++#include <crc.h>
++#include <driver.h>
++#include <fs.h>
++#include <getopt.h>
++#include <io.h>
++#include <malloc.h>
++#include <param.h>
++#include <progress.h>
++#include <linux/bch.h>
++#include <linux/bitops.h>
++#include <linux/mtd/mtd.h>
++#include <linux/mtd/nand.h>
++#include <linux/mtd/nand_s5pv210.h>
++#include <linux/mtd/rawnand.h>
++#include <linux/sizes.h>
++#include <mach/s3c-clocks.h>
++#include <mach/s3c-iomap.h>
++
++#include "internals.h"
++
++#define S5PV210_NFCONF			0x00000
++#define S5PV210_NFCONT			0x00004
++#define S5PV210_NFCMD			0x00008
++#define S5PV210_NFADDR			0x0000c
++#define S5PV210_NFDATA			0x00010
++#define S5PV210_NFSBLK			0x00020
++#define S5PV210_NFEBLK			0x00024
++#define S5PV210_NFSTAT			0x00028
++#define S5PV210_NFECCCONF		0x20000
++#define S5PV210_NFECCCONT		0x20020
++#define S5PV210_NFECCSTAT		0x20030
++#define S5PV210_NFECCSECSTAT		0x20040
++#define S5PV210_NFECCPRGECC		0x20090
++#define S5PV210_NFECCERL		0x200c0
++#define S5PV210_NFECCERP		0x200f0
++#define S5PV210_NFCONT_ENABLE		BIT(0)
++#define S5PV210_NFCONT_CS0		BIT(1)
++#define S5PV210_NFCONT_CS_MASK		(BIT(1) | BIT(2) | BIT(22) | BIT(23))
++#define S5PV210_NFCONT_INIT_SECC	BIT(4)
++#define S5PV210_NFCONT_INIT_MECC	BIT(5)
++#define S5PV210_NFCONT_ECC_LOCK	BIT(7)
++#define S5PV210_NFCONT_LOCK		BIT(16)
++#define S5PV210_NFCONT_LOCK_TIGHT	BIT(17)
++#define S5PV210_NFCONF_ADDR_CYCLE	BIT(1)
++#define S5PV210_NFSTAT_READY		BIT(0)
++#define S5PV210_NFSTAT_ILLEGAL_ACCESS	BIT(5)
++#define S5PV210_NFSTAT_CLEAR		(BIT(4) | BIT(5))
++#define S5PV210_NFCONF_EXT_ECC		(BIT(23) | BIT(24))
++#define S5PV210_NFCONF_MLC		BIT(3)
++#define S5PV210_NFCONF_PAGE_2K		BIT(2)
++#define S5PV210_NFECCCONT_INIT		BIT(2)
++#define S5PV210_NFECCCONT_ENCODE	BIT(16)
++#define S5PV210_NFECCSTAT_FREE		BIT(8)
++#define S5PV210_NFECCSTAT_DECODE_DONE	BIT(24)
++#define S5PV210_NFECCSTAT_ENCODE_DONE	BIT(25)
++#define S5PV210_NFECCSTAT_BUSY		BIT(31)
++#define S5PV210_NAND_CLOCK_GATE	(BIT(28) | BIT(24))
++#define S5PV210_NAND_TIMING_MASK	0xfff0
++#define S5PV210_NAND_TIMING_SLOW	0xfff0
++
++#define S5PV210_NAND_PAGE_SIZE		8192
++#define S5PV210_NAND_OOB_SIZE		640
++#define S5PV210_NAND_ECC_STEP		512
++#define S5PV210_NAND_ECC_SLOT		28
++#define S5PV210_NAND_ECC_PARITY		26
++#define S5PV210_NAND_ECC_STRENGTH	16
++#define S5PV210_NAND_ECC_OFFSET		36
++#define S5PV210_NAND_OOB_READ_ATTEMPTS	3
++#define S5PV210_NAND_ROM_PAGE_DATA	SZ_4K
++#define S5PV210_NAND_ROM_PAGES		4
++#define S5PV210_NAND_ROM_PARITY_OFFSET	(S5PV210_NAND_ROM_PAGE_DATA + 12)
++#define S5PV210_NAND_ROM_PARITY_SIZE	(S5PV210_NAND_ROM_PAGE_DATA / \
++					 S5PV210_NAND_ECC_STEP * S5PV210_NAND_ECC_PARITY)
++#define S5PV210_NAND_ROM_TRAILER_SIZE	(12 + S5PV210_NAND_ROM_PARITY_SIZE)
++#define S5PV210_NAND_BOOT_ECC_BYTES	13
++#define S5PV210_NAND_ROM_ECC_OFFSET	12
++#define S5PV210_NAND_BOOT_ECC_OFFSET	40
++#define S5PV210_NAND_BOOT_ECC_STRENGTH	8
++#define S5PV210_NAND_META_OFFSET	4
++#define S5PV210_NAND_META_SIZE		32
++#define S5PV210_NAND_META_ECC		484
++#define S5PV210_BCH40_STEP		1024
++#define S5PV210_BCH40_STRENGTH		40
++#define S5PV210_BCH40_DATA_BYTES	70
++#define S5PV210_BCH40_DATA_OFFSET	36
++#define S5PV210_BCH40_TAG_STRENGTH	16
++#define S5PV210_BCH40_TAG_BYTES		26
++#define S5PV210_BCH40_TAG_OFFSET	596
++#define S5PV210_NAND_ROOTFS_FIRST_PEB	16
++#define S5PV210_NAND_YAFFS_OOB_SIZE	64
++#define S5PV210_NAND_YAFFS_RECORD_SIZE	(S5PV210_NAND_PAGE_SIZE + \
++					 S5PV210_NAND_YAFFS_OOB_SIZE)
++#define S5PV210_NAND_SAMSUNG_ID	0xec
++#define S5PV210_NAND_DEVICE_ID		0xd7
++#define S5PV210_NAND_ENV_FIRST_PEB	1
++#define S5PV210_NAND_ENV_PEB_COUNT	3
++#define S5PV210_NAND_KERNEL_FIRST_PEB	4
++#define S5PV210_NAND_KERNEL_PEB_COUNT	10
++
++struct s5pv210_nand {
++	struct nand_chip chip;
++	struct nand_controller controller;
++	struct device *dev;
++	void __iomem *regs;
++	bool command_blocked;
++	struct bch_control *bch_data;
++	struct bch_control *bch_tags;
++	u8 bch_data_mask[S5PV210_BCH40_DATA_BYTES];
++	u8 bch_tag_mask[S5PV210_BCH40_TAG_BYTES];
++};
++
++static struct driver s5pv210_nand_driver;
++
++
++static bool s5pv210_command_allowed(int command)
++{
++	switch (command) {
++	case NAND_CMD_READ0:
++	case NAND_CMD_READ1:
++	case NAND_CMD_READOOB:
++	case NAND_CMD_READSTART:
++	case NAND_CMD_RNDOUT:
++	case NAND_CMD_RNDOUTSTART:
++	case NAND_CMD_READID:
++	case NAND_CMD_STATUS:
++	case NAND_CMD_PARAM:
++	case NAND_CMD_GET_FEATURES:
++	case NAND_CMD_RESET:
++		return true;
++	case NAND_CMD_SEQIN:
++	case NAND_CMD_PAGEPROG:
++	case NAND_CMD_ERASE1:
++	case NAND_CMD_ERASE2:
++		return IS_ENABLED(CONFIG_MTD_WRITE) ||
++		       IS_ENABLED(CONFIG_NAND_S5PV210_BOOT_WRITE) ||
++		       IS_ENABLED(CONFIG_NAND_S5PV210_ENV_WRITE) ||
++		       IS_ENABLED(CONFIG_NAND_S5PV210_KERNEL_WRITE) ||
++		       IS_ENABLED(CONFIG_CMD_NAND_S5PV210_LLF);
++	default:
++		return false;
++	}
++}
++
++static void s5pv210_cmd_ctrl(struct nand_chip *chip, int command,
++			     unsigned int control)
++{
++	struct s5pv210_nand *host = chip->priv;
++
++	if (command == NAND_CMD_NONE)
++		return;
++
++	if (control & NAND_CLE) {
++		host->command_blocked = !s5pv210_command_allowed(command);
++		if (host->command_blocked) {
++			dev_err(host->dev, "refusing NAND command 0x%02x\n", command);
++			return;
++		}
++		writeb(command, host->regs + S5PV210_NFCMD);
++	} else if ((control & NAND_ALE) && !host->command_blocked) {
++		writeb(command, host->regs + S5PV210_NFADDR);
++	}
++}
++
++static u8 s5pv210_read_byte(struct nand_chip *chip)
++{
++	struct s5pv210_nand *host = chip->priv;
++
++	return readb(host->regs + S5PV210_NFDATA);
++}
++
++static void s5pv210_write_forbidden(struct nand_chip *chip, const u8 *buf,
++				    int length)
++{
++	struct s5pv210_nand *host = chip->priv;
++
++	dev_err(host->dev, "refusing NAND data write\n");
++}
++
++static void s5pv210_read_buf(struct nand_chip *chip, u8 *buf, int len)
++{
++	struct s5pv210_nand *host = chip->priv;
++	void __iomem *nfdata = host->regs + S5PV210_NFDATA;
++
++	if (((uintptr_t)buf & 3) == 0 && len >= 4) {
++		int words = len >> 2;
++		readsl(nfdata, buf, words);
++		buf += words << 2;
++		len &= 3;
++	}
++	while (len-- > 0)
++		*buf++ = readb(nfdata);
++}
++
++static bool s5pv210_all_ff_fast(const u8 *buf, unsigned int len)
++{
++	if (((uintptr_t)buf & 3) == 0) {
++		const u32 *w = (const u32 *)buf;
++		unsigned int words = len >> 2;
++		while (words--)
++			if (*w++ != 0xffffffffU)
++				return false;
++		buf = (const u8 *)w;
++		len &= 3;
++	}
++	while (len--)
++		if (*buf++ != 0xff)
++			return false;
++	return true;
++}
++
++static void s5pv210_write_buf(struct nand_chip *chip, const u8 *buf,
++			      int length)
++{
++	struct s5pv210_nand *host = chip->priv;
++
++	while (length--)
++		writeb(*buf++, host->regs + S5PV210_NFDATA);
++}
++
++
++static void s5pv210_select_chip(struct nand_chip *chip, int target)
++{
++	struct s5pv210_nand *host = chip->priv;
++	u32 value = readl(host->regs + S5PV210_NFCONT);
++
++	value |= S5PV210_NFCONT_CS_MASK;
++	if (target == 0)
++		value &= ~S5PV210_NFCONT_CS0;
++
++	writel(value, host->regs + S5PV210_NFCONT);
++}
++
++static int s5pv210_dev_ready(struct nand_chip *chip)
++{
++	struct s5pv210_nand *host = chip->priv;
++
++	return !!(readl(host->regs + S5PV210_NFSTAT) & S5PV210_NFSTAT_READY);
++}
++
++static int s5pv210_encode_chunk(struct nand_chip *chip, const u8 *data,
++				unsigned int length, u8 *parity)
++{
++	struct s5pv210_nand *host = chip->priv;
++	u32 value, status;
++	uint64_t start;
++	unsigned int index, byte;
++	int ret;
++
++	if (!length || length > S5PV210_NAND_ECC_STEP)
++		return -EINVAL;
++
++	value = readl(host->regs + S5PV210_NFCONF) | S5PV210_NFCONF_EXT_ECC;
++	writel(value, host->regs + S5PV210_NFCONF);
++	writel(((length - 1) << 16) | 5, host->regs + S5PV210_NFECCCONF);
++
++	value = readl(host->regs + S5PV210_NFECCCONT);
++	value |= S5PV210_NFECCCONT_ENCODE;
++	writel(value, host->regs + S5PV210_NFECCCONT);
++	writel(S5PV210_NFSTAT_CLEAR, host->regs + S5PV210_NFSTAT);
++	writel(S5PV210_NFECCSTAT_DECODE_DONE |
++	       S5PV210_NFECCSTAT_ENCODE_DONE,
++	       host->regs + S5PV210_NFECCSTAT);
++
++	value = readl(host->regs + S5PV210_NFCONT);
++	writel(value & ~S5PV210_NFCONT_ECC_LOCK,
++	       host->regs + S5PV210_NFCONT);
++	value = readl(host->regs + S5PV210_NFECCCONT);
++	writel(value | S5PV210_NFECCCONT_INIT,
++	       host->regs + S5PV210_NFECCCONT);
++
++	ret = nand_write_data_op(chip, data, length, false);
++	value = readl(host->regs + S5PV210_NFCONT);
++	writel(value | S5PV210_NFCONT_ECC_LOCK,
++	       host->regs + S5PV210_NFCONT);
++	if (ret)
++		return ret;
++
++	start = get_time_ns();
++	do {
++		status = readl(host->regs + S5PV210_NFECCSTAT);
++		if ((status & S5PV210_NFECCSTAT_ENCODE_DONE) &&
++		    !(status & S5PV210_NFECCSTAT_BUSY))
++			break;
++	} while (!is_timeout(start, 100 * MSECOND));
++
++	if (!(status & S5PV210_NFECCSTAT_ENCODE_DONE) ||
++	    (status & S5PV210_NFECCSTAT_BUSY))
++		return -ETIMEDOUT;
++
++	writel(S5PV210_NFECCSTAT_ENCODE_DONE,
++	       host->regs + S5PV210_NFECCSTAT);
++
++	for (index = 0; index < S5PV210_NAND_ECC_SLOT / 4; index++) {
++		value = readl(host->regs + S5PV210_NFECCPRGECC + index * 4);
++		if (index == S5PV210_NAND_ECC_SLOT / 4 - 1)
++			value |= 0xffff0000;
++		for (byte = 0; byte < 4; byte++)
++			parity[index * 4 + byte] = value >> (byte * 8);
++	}
++
++	return 0;
++}
++
++static void s5pv210_bch40_make_mask(struct bch_control *bch, unsigned int length,
++				    u8 *scratch, u8 *mask)
++{
++	unsigned int i;
++
++	memset(scratch, 0xff, length);
++	memset(mask, 0, bch->ecc_bytes);
++	encode_bch(bch, scratch, length, mask);
++	for (i = 0; i < bch->ecc_bytes; i++)
++		mask[i] ^= 0xff;
++}
++
++static void s5pv210_bch40_codec_free(struct s5pv210_nand *host)
++{
++	if (host->bch_tags) {
++		free_bch(host->bch_tags);
++		host->bch_tags = NULL;
++	}
++	if (host->bch_data) {
++		free_bch(host->bch_data);
++		host->bch_data = NULL;
++	}
++}
++
++static int s5pv210_bch40_codec_init(struct s5pv210_nand *host)
++{
++	u8 *scratch;
++
++	host->bch_data = init_bch(14, S5PV210_BCH40_STRENGTH, 0);
++	if (!host->bch_data)
++		return -ENOMEM;
++	host->bch_tags = init_bch(13, S5PV210_BCH40_TAG_STRENGTH, 0);
++	if (!host->bch_tags) {
++		s5pv210_bch40_codec_free(host);
++		return -ENOMEM;
++	}
++	if (host->bch_data->ecc_bytes != S5PV210_BCH40_DATA_BYTES ||
++	    host->bch_tags->ecc_bytes != S5PV210_BCH40_TAG_BYTES) {
++		s5pv210_bch40_codec_free(host);
++		return -EINVAL;
++	}
++	scratch = malloc(S5PV210_BCH40_STEP);
++	if (!scratch) {
++		s5pv210_bch40_codec_free(host);
++		return -ENOMEM;
++	}
++	s5pv210_bch40_make_mask(host->bch_data, S5PV210_BCH40_STEP,
++				scratch, host->bch_data_mask);
++	s5pv210_bch40_make_mask(host->bch_tags, S5PV210_NAND_META_SIZE,
++				scratch, host->bch_tag_mask);
++	free(scratch);
++	return 0;
++}
++
++static void s5pv210_bch40_encode_step(struct bch_control *bch, const u8 *data,
++				      unsigned int length, const u8 *mask,
++				      u8 *ecc)
++{
++	unsigned int i;
++
++	memset(ecc, 0, bch->ecc_bytes);
++	encode_bch(bch, data, length, ecc);
++	for (i = 0; i < bch->ecc_bytes; i++)
++		ecc[i] ^= mask[i];
++}
++
++static int s5pv210_bch40_decode_step(struct bch_control *bch, u8 *data,
++				     unsigned int length, const u8 *mask,
++				     u8 *ecc)
++{
++	unsigned int locations[S5PV210_BCH40_STRENGTH];
++	u8 unmasked[S5PV210_BCH40_DATA_BYTES];
++	unsigned int i, pos, count;
++	int ret;
++
++	for (i = 0; i < bch->ecc_bytes; i++)
++		unmasked[i] = ecc[i] ^ mask[i];
++	ret = decode_bch(bch, data, length, unmasked, NULL, NULL, locations);
++	if (ret < 0)
++		return ret;
++	count = ret;
++	if (count > bch->t)
++		return -EBADMSG;
++	for (i = 0; i < count; i++) {
++		if (locations[i] >= (length + bch->ecc_bytes) * 8)
++			return -EBADMSG;
++	}
++	for (i = 0; i < count; i++) {
++		pos = locations[i];
++		if (pos < length * 8) {
++			data[pos / 8] ^= 1U << (pos % 8);
++		} else {
++			pos -= length * 8;
++			ecc[pos / 8] ^= 1U << (pos % 8);
++		}
++	}
++	return ret;
++}
++
++static void s5pv210_bch40_encode_page(struct s5pv210_nand *host,
++				      const u8 *data, u8 *oob)
++{
++	unsigned int step;
++
++	memset(oob, 0xff, S5PV210_NAND_META_OFFSET);
++	memset(oob + S5PV210_BCH40_TAG_OFFSET + S5PV210_BCH40_TAG_BYTES, 0xff,
++	       S5PV210_NAND_OOB_SIZE -
++	       (S5PV210_BCH40_TAG_OFFSET + S5PV210_BCH40_TAG_BYTES));
++	for (step = 0; step < S5PV210_NAND_PAGE_SIZE / S5PV210_BCH40_STEP; step++)
++		s5pv210_bch40_encode_step(host->bch_data,
++			data + step * S5PV210_BCH40_STEP, S5PV210_BCH40_STEP,
++			host->bch_data_mask,
++			oob + S5PV210_BCH40_DATA_OFFSET +
++			step * S5PV210_BCH40_DATA_BYTES);
++	s5pv210_bch40_encode_step(host->bch_tags,
++		oob + S5PV210_NAND_META_OFFSET, S5PV210_NAND_META_SIZE,
++		host->bch_tag_mask, oob + S5PV210_BCH40_TAG_OFFSET);
++}
++
++static int s5pv210_write_page(struct nand_chip *chip, const u8 *buf,
++			      int oob_required, int page)
++{
++	struct s5pv210_nand *host = chip->priv;
++	struct mtd_info *mtd = nand_to_mtd(chip);
++	u8 status;
++	u32 nfstat;
++	int ret;
++
++	if (!oob_required)
++		memset(chip->oob_poi, 0xff, mtd->oobsize);
++	s5pv210_bch40_encode_page(host, buf, chip->oob_poi);
++
++	ret = nand_prog_page_begin_op(chip, page, 0, buf, mtd->writesize);
++	if (ret)
++		return ret;
++	ret = nand_write_data_op(chip, chip->oob_poi, mtd->oobsize, false);
++	if (ret)
++		goto abort_program;
++	ret = nand_prog_page_end_op(chip);
++	if (ret)
++		goto abort_program;
++
++	nfstat = readl(host->regs + S5PV210_NFSTAT);
++	if (nfstat & S5PV210_NFSTAT_ILLEGAL_ACCESS) {
++		dev_err(host->dev,
++			"NAND controller rejected page %d: NFSTAT=%08x NFSBLK=%08x NFEBLK=%08x\n",
++			page, nfstat, readl(host->regs + S5PV210_NFSBLK),
++			readl(host->regs + S5PV210_NFEBLK));
++		ret = -EACCES;
++		goto abort_program;
++	}
++	ret = nand_status_op(chip, &status);
++	if (ret)
++		goto abort_program;
++	if (status & NAND_STATUS_FAIL) {
++		dev_err(host->dev, "NAND page %d program status %02x\n",
++			page, status);
++		ret = -EIO;
++		goto abort_program;
++	}
++	return 0;
++
++abort_program:
++	nand_reset_op(chip);
++	return ret;
++}
++
++static int s5pv210_read_raw_page(struct nand_chip *chip, u8 *buf,
++				 int oob_required, int page);
++static int s5pv210_read_page(struct nand_chip *chip, u8 *buf,
++			     int oob_required, int page);
++
++static int s5pv210_verify_bch40_page(struct nand_chip *chip, unsigned int page,
++				     const u8 *expected_data,
++				     const u8 *expected_tags, u8 *verify,
++				     unsigned int *max_data_bf_out,
++				     unsigned int *tag_bf_out)
++{
++	struct s5pv210_nand *host = chip->priv;
++	struct mtd_info *mtd = nand_to_mtd(chip);
++	unsigned int step, max_data_bf = 0;
++	int ret;
++
++	ret = s5pv210_read_raw_page(chip, verify, 1, page);
++	if (ret)
++		return ret;
++	for (step = 0; step < S5PV210_NAND_PAGE_SIZE / S5PV210_BCH40_STEP; step++) {
++		ret = s5pv210_bch40_decode_step(host->bch_data,
++			verify + step * S5PV210_BCH40_STEP, S5PV210_BCH40_STEP,
++			host->bch_data_mask,
++			chip->oob_poi + S5PV210_BCH40_DATA_OFFSET +
++			step * S5PV210_BCH40_DATA_BYTES);
++		if (ret < 0)
++			return ret;
++		if ((unsigned int)ret > max_data_bf)
++			max_data_bf = ret;
++	}
++	ret = s5pv210_bch40_decode_step(host->bch_tags,
++		chip->oob_poi + S5PV210_NAND_META_OFFSET, S5PV210_NAND_META_SIZE,
++		host->bch_tag_mask, chip->oob_poi + S5PV210_BCH40_TAG_OFFSET);
++	if (ret < 0)
++		return ret;
++	if (max_data_bf_out)
++		*max_data_bf_out = max_data_bf;
++	if (tag_bf_out)
++		*tag_bf_out = ret;
++	if (memcmp(verify, expected_data, mtd->writesize))
++		return -EIO;
++	if (expected_tags &&
++	    memcmp(chip->oob_poi + S5PV210_NAND_META_OFFSET,
++		   expected_tags, S5PV210_NAND_META_SIZE))
++		return -EIO;
++	return 0;
++}
++
++static int s5pv210_decode_chunk(struct nand_chip *chip, unsigned int column,
++				u8 *data, unsigned int length, u8 *parity);
++
++static int s5pv210_verify_boot_page(struct nand_chip *chip, unsigned int page,
++		const u8 *data, u8 *verify, u8 *oob_verify,
++		const u8 *expected_oob, bool report_corrections,
++		unsigned int *corrected_errors)
++{
++	struct s5pv210_nand *host = chip->priv;
++	struct mtd_info *mtd = nand_to_mtd(chip);
++	u8 parity[S5PV210_NAND_ECC_SLOT];
++	unsigned int data_length = page < S5PV210_NAND_ROM_PAGES ?
++		S5PV210_NAND_ROM_PAGE_DATA : mtd->writesize;
++	unsigned int sector, index, attempt;
++	bool strict_oob_match;
++	int ret;
++
++	if (page < S5PV210_NAND_ROM_PAGES) {
++		ret = nand_read_page_op(chip, page, S5PV210_NAND_ROM_PAGE_DATA,
++			verify + S5PV210_NAND_ROM_PAGE_DATA,
++			S5PV210_NAND_ROM_TRAILER_SIZE);
++		if (ret || !s5pv210_dev_ready(chip))
++			return ret ? ret : -ETIMEDOUT;
++		for (index = S5PV210_NAND_ROM_PAGE_DATA;
++		     index < S5PV210_NAND_ROM_PAGE_DATA +
++			     S5PV210_NAND_ROM_TRAILER_SIZE; index++) {
++			if (data[index] == verify[index])
++				continue;
++			dev_err(host->dev,
++				"boot page %u: ROM data mismatch at %04x, wrote %02x read %02x\n",
++				page, index, data[index], verify[index]);
++			return -EIO;
++		}
++	}
++
++	for (attempt = 0; attempt < S5PV210_NAND_OOB_READ_ATTEMPTS; attempt++) {
++		ret = nand_read_oob_op(chip, page, 0, oob_verify, mtd->oobsize);
++		if (ret || !s5pv210_dev_ready(chip)) {
++			if (!ret)
++				ret = -ETIMEDOUT;
++			dev_err(host->dev, "boot page %u: OOB readback failed: %d\n",
++				page, ret);
++			return ret;
++		}
++		strict_oob_match = true;
++		if (page < S5PV210_NAND_ROM_PAGES) {
++			for (index = 0; index < mtd->oobsize; index++)
++				if (expected_oob[index] != oob_verify[index]) {
++					strict_oob_match = false;
++					break;
++				}
++		} else {
++			for (index = 0; index < S5PV210_NAND_META_OFFSET; index++)
++				if (expected_oob[index] != oob_verify[index]) {
++					strict_oob_match = false;
++					break;
++				}
++		}
++		if (strict_oob_match)
++			break;
++		if (attempt + 1 < S5PV210_NAND_OOB_READ_ATTEMPTS)
++			dev_warn(host->dev,
++				 "boot page %u: OOB mismatch at %03x, wrote %02x read %02x; retrying read\n",
++				 page, index, expected_oob[index], oob_verify[index]);
++	}
++	if (!strict_oob_match) {
++		dev_err(host->dev,
++			"boot page %u: OOB mismatch at %03x, wrote %02x read %02x after %u reads\n",
++			page, index, expected_oob[index], oob_verify[index], attempt);
++		return -EIO;
++	}
++
++	if (page >= S5PV210_NAND_ROM_PAGES) {
++		ret = s5pv210_decode_chunk(chip,
++			mtd->writesize + S5PV210_NAND_META_OFFSET,
++			oob_verify + S5PV210_NAND_META_OFFSET,
++			S5PV210_NAND_META_SIZE,
++			oob_verify + S5PV210_NAND_META_ECC);
++		if (ret < 0) {
++			dev_err(host->dev,
++				"boot page %u: metadata BCH16 readback failed: %d\n",
++				page, ret);
++			return ret;
++		}
++		if (corrected_errors)
++			*corrected_errors += ret;
++		if (report_corrections && ret)
++			dev_warn(host->dev,
++				 "boot page %u: metadata BCH16 corrected %d errors\n",
++				 page, ret);
++		for (index = S5PV210_NAND_META_OFFSET;
++		     index < S5PV210_NAND_META_OFFSET + S5PV210_NAND_META_SIZE;
++		     index++) {
++			if (expected_oob[index] == oob_verify[index])
++				continue;
++			dev_err(host->dev,
++				"boot page %u: metadata mismatch at %03x, wrote %02x read %02x\n",
++				page, index, expected_oob[index], oob_verify[index]);
++			return -EIO;
++		}
++	}
++
++	for (sector = 0; sector < data_length / S5PV210_NAND_ECC_STEP;
++	     sector++) {
++		unsigned int offset = sector * S5PV210_NAND_ECC_STEP;
++
++		if (page < S5PV210_NAND_ROM_PAGES) {
++			memcpy(parity, verify + S5PV210_NAND_ROM_PARITY_OFFSET +
++			       sector * S5PV210_NAND_ECC_PARITY,
++			       S5PV210_NAND_ECC_PARITY);
++			memset(parity + S5PV210_NAND_ECC_PARITY, 0xff,
++			       S5PV210_NAND_ECC_SLOT - S5PV210_NAND_ECC_PARITY);
++		} else {
++			memcpy(parity, oob_verify + S5PV210_NAND_ECC_OFFSET +
++			       sector * S5PV210_NAND_ECC_SLOT, sizeof(parity));
++		}
++		ret = s5pv210_decode_chunk(chip, offset, verify + offset,
++					   S5PV210_NAND_ECC_STEP, parity);
++		if (ret < 0) {
++			dev_err(host->dev,
++				"boot page %u sector %u: BCH16 readback failed: %d\n",
++				page, sector, ret);
++			return ret;
++		}
++		if (ret) {
++			if (corrected_errors)
++				*corrected_errors += ret;
++			if (report_corrections)
++				dev_warn(host->dev,
++				 "boot page %u sector %u: BCH16 corrected %d errors\n",
++				 page, sector, ret);
++		}
++
++		for (index = offset; index < offset + S5PV210_NAND_ECC_STEP;
++		     index++) {
++			if (data[index] == verify[index])
++				continue;
++			dev_err(host->dev,
++				"boot page %u: BCH16 data mismatch at %04x, wrote %02x read %02x\n",
++				page, index, data[index], verify[index]);
++			return -EIO;
++		}
++	}
++
++	return 0;
++}
++
++static int s5pv210_write_boot_page(struct nand_chip *chip, unsigned int page,
++				   u8 *data, u8 *verify,
++				   u8 *oob_verify)
++{
++	struct s5pv210_nand *host = chip->priv;
++	struct mtd_info *mtd = nand_to_mtd(chip);
++	u8 parity[S5PV210_NAND_ECC_SLOT];
++	u8 status;
++	unsigned int sector, data_length = page < S5PV210_NAND_ROM_PAGES ?
++		S5PV210_NAND_ROM_PAGE_DATA : mtd->writesize;
++	int ret;
++
++	memset(chip->oob_poi, 0xff, mtd->oobsize);
++	ret = nand_prog_page_begin_op(chip, page, 0, NULL, 0);
++	if (ret) {
++		dev_err(host->dev, "boot page %u: program begin failed: %d\n",
++			page, ret);
++		goto abort_program;
++	}
++
++	for (sector = 0; sector < data_length / S5PV210_NAND_ECC_STEP;
++	     sector++) {
++		ret = s5pv210_encode_chunk(chip,
++			data + sector * S5PV210_NAND_ECC_STEP,
++			S5PV210_NAND_ECC_STEP, parity);
++		if (ret) {
++			dev_err(host->dev,
++				"boot page %u: ECC encode sector %u failed: %d\n",
++				page, sector, ret);
++			goto abort_program;
++		}
++		if (page < S5PV210_NAND_ROM_PAGES)
++			memcpy(data + S5PV210_NAND_ROM_PARITY_OFFSET +
++			       sector * S5PV210_NAND_ECC_PARITY, parity,
++			       S5PV210_NAND_ECC_PARITY);
++		else
++			memcpy(chip->oob_poi + S5PV210_NAND_ECC_OFFSET +
++			       sector * S5PV210_NAND_ECC_SLOT, parity, sizeof(parity));
++	}
++
++	if (page < S5PV210_NAND_ROM_PAGES) {
++		ret = nand_write_data_op(chip, data + S5PV210_NAND_ROM_PAGE_DATA,
++			12 + S5PV210_NAND_ROM_PARITY_SIZE, false);
++	} else {
++		ret = nand_write_data_op(chip, chip->oob_poi,
++					 S5PV210_NAND_META_OFFSET, false);
++		if (ret)
++			goto abort_program;
++		ret = s5pv210_encode_chunk(chip,
++			chip->oob_poi + S5PV210_NAND_META_OFFSET,
++			S5PV210_NAND_META_SIZE, parity);
++		if (ret)
++			goto abort_program;
++		memcpy(chip->oob_poi + S5PV210_NAND_META_ECC, parity, sizeof(parity));
++		ret = nand_write_data_op(chip,
++			chip->oob_poi + S5PV210_NAND_ECC_OFFSET,
++			mtd->oobsize - S5PV210_NAND_ECC_OFFSET, false);
++	}
++	if (ret) {
++		dev_err(host->dev, "boot page %u: OOB write failed: %d\n",
++			page, ret);
++		goto abort_program;
++	}
++	ret = nand_prog_page_end_op(chip);
++	if (ret) {
++		dev_err(host->dev, "boot page %u: program end failed: %d\n",
++			page, ret);
++		goto abort_program;
++	}
++	ret = nand_status_op(chip, &status);
++	if (ret) {
++		dev_err(host->dev, "boot page %u: status read failed: %d\n",
++			page, ret);
++		goto abort_program;
++	}
++	if (status & NAND_STATUS_FAIL) {
++		dev_err(host->dev, "boot page %u: NAND status %02x\n",
++			page, status);
++		ret = -EIO;
++		goto abort_program;
++	}
++	return s5pv210_verify_boot_page(chip, page, data, verify, oob_verify,
++					 chip->oob_poi, true, NULL);
++
++abort_program:
++	nand_reset_op(chip);
++	return ret;
++}
++
++int s5pv210_nand_write_boot_image(struct mtd_info *mtd, const void *image,
++				  size_t length)
++{
++	struct nand_chip *chip;
++	struct s5pv210_nand *host;
++	const u8 *source = image;
++	u8 *page_data, *verify, *oob_verify, *expected_oobs;
++	u8 expected_rom_parity[S5PV210_NAND_ROM_PAGES][S5PV210_NAND_ROM_PARITY_SIZE];
++	u8 status;
++	size_t offset, page_count;
++	unsigned int page = 0;
++	bool target_selected = false;
++	int bad, ret;
++
++	if (!IS_ENABLED(CONFIG_NAND_S5PV210_BOOT_WRITE))
++		return -EROFS;
++	if (!mtd || !image || !length || mtd->parent ||
++	    (mtd->type != MTD_NANDFLASH &&
++	     mtd->type != MTD_MLCNANDFLASH))
++		return -EINVAL;
++	if (mtd->writesize != S5PV210_NAND_PAGE_SIZE ||
++	    mtd->oobsize != S5PV210_NAND_OOB_SIZE ||
++	    mtd->erasesize != SZ_1M || length < SZ_16K ||
++	    length > mtd->erasesize - SZ_16K ||
++	    S5PV210_NAND_ECC_OFFSET +
++	    mtd->writesize / S5PV210_NAND_ECC_STEP *
++	    S5PV210_NAND_ECC_SLOT > mtd->oobsize)
++		return -EINVAL;
++
++	chip = mtd_to_nand(mtd);
++	host = chip->priv;
++	page_count = S5PV210_NAND_ROM_PAGES +
++		DIV_ROUND_UP(length - SZ_16K, mtd->writesize);
++	page_data = kmalloc(mtd->writesize, GFP_KERNEL);
++	verify = kmalloc(mtd->writesize, GFP_KERNEL);
++	oob_verify = kmalloc(mtd->oobsize, GFP_KERNEL);
++	expected_oobs = kmalloc(page_count * mtd->oobsize, GFP_KERNEL);
++	if (!page_data || !verify || !oob_verify || !expected_oobs) {
++		ret = -ENOMEM;
++		goto free_buffers;
++	}
++
++	bad = mtd_block_isbad(mtd, 0);
++	if (bad) {
++		dev_err(host->dev, "boot PEB 0 bad-block check failed: %d\n", bad);
++		ret = bad < 0 ? bad : -EIO;
++		goto free_buffers;
++	}
++
++	nand_select_target(chip, 0);
++	target_selected = true;
++	ret = nand_erase_op(chip, 0);
++	if (ret) {
++		dev_err(host->dev, "boot PEB 0 erase failed: %d\n", ret);
++		goto deselect_target;
++	}
++	ret = nand_status_op(chip, &status);
++	if (ret) {
++		dev_err(host->dev, "boot PEB 0 status read failed: %d\n", ret);
++		goto deselect_target;
++	}
++	if (status & NAND_STATUS_FAIL) {
++		dev_err(host->dev, "boot PEB 0 erase status %02x\n", status);
++		ret = -EIO;
++		goto deselect_target;
++	}
++
++	for (offset = 0; offset < length; page++) {
++		size_t page_length = page < S5PV210_NAND_ROM_PAGES ?
++			S5PV210_NAND_ROM_PAGE_DATA : mtd->writesize;
++		size_t count = min_t(size_t, page_length, length - offset);
++
++		memset(page_data, 0xff, mtd->writesize);
++		memcpy(page_data, source + offset, count);
++		ret = s5pv210_write_boot_page(chip, page, page_data, verify,
++					      oob_verify);
++		if (ret)
++			goto deselect_target;
++		if (page < S5PV210_NAND_ROM_PAGES)
++			memcpy(expected_rom_parity[page],
++			       page_data + S5PV210_NAND_ROM_PARITY_OFFSET,
++			       S5PV210_NAND_ROM_PARITY_SIZE);
++		memcpy(expected_oobs + page * mtd->oobsize, chip->oob_poi,
++		       mtd->oobsize);
++		offset += count;
++	}
++
++	for (offset = 0, page = 0; offset < length; page++) {
++		size_t page_length = page < S5PV210_NAND_ROM_PAGES ?
++			S5PV210_NAND_ROM_PAGE_DATA : mtd->writesize;
++		size_t count = min_t(size_t, page_length, length - offset);
++
++		memset(page_data, 0xff, mtd->writesize);
++		memcpy(page_data, source + offset, count);
++		if (page < S5PV210_NAND_ROM_PAGES)
++			memcpy(page_data + S5PV210_NAND_ROM_PARITY_OFFSET,
++			       expected_rom_parity[page], S5PV210_NAND_ROM_PARITY_SIZE);
++		ret = s5pv210_verify_boot_page(chip, page, page_data, verify,
++					       oob_verify,
++					       expected_oobs + page * mtd->oobsize,
++					       true, NULL);
++		if (ret) {
++			dev_err(host->dev, "boot page %u: final verification failed\n",
++				page);
++			goto deselect_target;
++		}
++		offset += count;
++	}
++
++	dev_info(host->dev, "updated BCH16 boot image in PEB 0 (%zu bytes)\n",
++		 length);
++	ret = 0;
++
++deselect_target:
++	if (target_selected)
++		nand_deselect_target(chip);
++free_buffers:
++	kfree(expected_oobs);
++	kfree(oob_verify);
++	kfree(verify);
++	kfree(page_data);
++	return ret;
++}
++
++int s5pv210_nand_write_env_image(struct mtd_info *mtd, const void *image,
++				 size_t length)
++{
++	struct nand_chip *chip;
++	struct s5pv210_nand *host;
++	u8 *page_data, *verify, *oob_verify;
++	u8 status;
++	size_t offset;
++	unsigned int page, first_page;
++	int peb, bad, ret;
++	bool target_selected = false;
++
++	if (!IS_ENABLED(CONFIG_NAND_S5PV210_ENV_WRITE))
++		return -EROFS;
++	if (!mtd || !image || !length || mtd->parent ||
++	    (mtd->type != MTD_NANDFLASH &&
++	     mtd->type != MTD_MLCNANDFLASH))
++		return -EINVAL;
++	if (mtd->writesize != S5PV210_NAND_PAGE_SIZE ||
++	    mtd->oobsize != S5PV210_NAND_OOB_SIZE ||
++	    mtd->erasesize != SZ_1M || length > mtd->erasesize ||
++	    (S5PV210_NAND_ENV_FIRST_PEB + S5PV210_NAND_ENV_PEB_COUNT) *
++	    mtd->erasesize > mtd->size)
++		return -EINVAL;
++
++	chip = mtd_to_nand(mtd);
++	host = chip->priv;
++	for (peb = S5PV210_NAND_ENV_FIRST_PEB;
++	     peb < S5PV210_NAND_ENV_FIRST_PEB + S5PV210_NAND_ENV_PEB_COUNT;
++	     peb++) {
++		bad = mtd_block_isbad(mtd, (loff_t)peb * mtd->erasesize);
++		if (bad < 0)
++			return bad;
++		if (!bad)
++			break;
++	}
++	if (peb == S5PV210_NAND_ENV_FIRST_PEB + S5PV210_NAND_ENV_PEB_COUNT)
++		return -ENOSPC;
++
++	page_data = kmalloc(mtd->writesize, GFP_KERNEL);
++	verify = kmalloc(mtd->writesize, GFP_KERNEL);
++	oob_verify = kmalloc(mtd->oobsize, GFP_KERNEL);
++	if (!page_data || !verify || !oob_verify) {
++		ret = -ENOMEM;
++		goto free_buffers;
++	}
++
++	first_page = peb * (mtd->erasesize >> chip->page_shift);
++	nand_select_target(chip, 0);
++	target_selected = true;
++	ret = nand_erase_op(chip, peb);
++	if (ret) {
++		dev_err(host->dev, "ENV PEB %d erase failed: %d\n", peb, ret);
++		goto deselect_target;
++	}
++	ret = nand_status_op(chip, &status);
++	if (ret)
++		goto deselect_target;
++	if (status & NAND_STATUS_FAIL) {
++		dev_err(host->dev, "ENV PEB %d erase status %02x\n", peb, status);
++		ret = -EIO;
++		goto deselect_target;
++	}
++
++	for (offset = 0, page = 0; offset < length; page++) {
++		size_t count = min_t(size_t, mtd->writesize, length - offset);
++		unsigned int nand_page = first_page + page;
++
++		memset(page_data, 0xff, mtd->writesize);
++		memcpy(page_data, (const u8 *)image + offset, count);
++		memset(chip->oob_poi, 0xff, mtd->oobsize);
++		ret = s5pv210_write_page(chip, page_data, 0, nand_page);
++		if (ret) {
++			dev_err(host->dev,
++				"ENV PEB %d page %u program failed: %d\n",
++				peb, nand_page, ret);
++			goto deselect_target;
++		}
++		ret = s5pv210_verify_bch40_page(chip, nand_page, page_data,
++						NULL, verify, NULL, NULL);
++		if (ret) {
++			dev_err(host->dev,
++				"ENV PEB %d page %u readback failed: %d\n",
++				peb, nand_page, ret);
++			goto deselect_target;
++		}
++		offset += count;
++	}
++
++	dev_info(host->dev, "updated ENVFS in PEB %d (%zu bytes)\n",
++		 peb, length);
++	ret = 0;
++
++deselect_target:
++	if (target_selected)
++		nand_deselect_target(chip);
++free_buffers:
++	kfree(oob_verify);
++	kfree(verify);
++	kfree(page_data);
++	return ret;
++}
++
++int s5pv210_nand_write_kernel_image(struct mtd_info *mtd, const void *image,
++				    size_t length)
++{
++	struct nand_chip *chip;
++	struct s5pv210_nand *host;
++	int good_pebs[S5PV210_NAND_KERNEL_PEB_COUNT];
++	u8 *page_data, *verify, *oob_verify;
++	u8 status;
++	size_t offset = 0;
++	unsigned int pages_per_peb, blocks_to_write, block_index;
++	int peb, bad, good_count = 0, ret;
++	int first_written_peb = -1, last_written_peb = -1;
++	bool target_selected = false;
++
++	if (!IS_ENABLED(CONFIG_NAND_S5PV210_KERNEL_WRITE))
++		return -EROFS;
++	if (!mtd || !image || !length || mtd->parent ||
++	    (mtd->type != MTD_NANDFLASH &&
++	     mtd->type != MTD_MLCNANDFLASH))
++		return -EINVAL;
++	if (mtd->writesize != S5PV210_NAND_PAGE_SIZE ||
++	    mtd->oobsize != S5PV210_NAND_OOB_SIZE ||
++	    mtd->erasesize != SZ_1M ||
++	    (S5PV210_NAND_KERNEL_FIRST_PEB + S5PV210_NAND_KERNEL_PEB_COUNT) *
++	    mtd->erasesize > mtd->size)
++		return -EINVAL;
++
++	chip = mtd_to_nand(mtd);
++	host = chip->priv;
++	for (peb = S5PV210_NAND_KERNEL_FIRST_PEB;
++	     peb < S5PV210_NAND_KERNEL_FIRST_PEB +
++		   S5PV210_NAND_KERNEL_PEB_COUNT; peb++) {
++		bad = mtd_block_isbad(mtd, (loff_t)peb * mtd->erasesize);
++		if (bad < 0)
++			return bad;
++		if (!bad)
++			good_pebs[good_count++] = peb;
++	}
++	if ((size_t)good_count * mtd->erasesize < length)
++		return -ENOSPC;
++
++	blocks_to_write = DIV_ROUND_UP(length, mtd->erasesize);
++	pages_per_peb = mtd->erasesize / mtd->writesize;
++	page_data = kmalloc(mtd->writesize, GFP_KERNEL);
++	verify = kmalloc(mtd->writesize, GFP_KERNEL);
++	oob_verify = kmalloc(mtd->oobsize, GFP_KERNEL);
++	if (!page_data || !verify || !oob_verify) {
++		ret = -ENOMEM;
++		goto free_buffers;
++	}
++
++	nand_select_target(chip, 0);
++	target_selected = true;
++	for (block_index = 0; block_index < blocks_to_write; block_index++) {
++		size_t block_offset = 0;
++		size_t block_length = min_t(size_t, mtd->erasesize,
++						    length - offset);
++		unsigned int page_in_peb;
++
++		peb = good_pebs[block_index];
++		ret = nand_erase_op(chip, peb);
++		if (ret) {
++			dev_err(host->dev, "kernel PEB %d erase failed: %d\n",
++				peb, ret);
++			goto deselect_target;
++		}
++		ret = nand_status_op(chip, &status);
++		if (ret)
++			goto deselect_target;
++		if (status & NAND_STATUS_FAIL) {
++			dev_err(host->dev, "kernel PEB %d erase status %02x\n",
++				peb, status);
++			ret = -EIO;
++			goto deselect_target;
++		}
++
++		for (page_in_peb = 0; block_offset < block_length;
++		     page_in_peb++) {
++			size_t count = min_t(size_t, mtd->writesize,
++						    block_length - block_offset);
++			unsigned int nand_page = peb * pages_per_peb + page_in_peb;
++
++			memset(page_data, 0xff, mtd->writesize);
++			memcpy(page_data, (const u8 *)image + offset, count);
++			memset(chip->oob_poi, 0xff, mtd->oobsize);
++			ret = s5pv210_write_page(chip, page_data, 0, nand_page);
++			if (ret) {
++				dev_err(host->dev,
++					"kernel PEB %d page %u program failed: %d\n",
++					peb, nand_page, ret);
++				goto deselect_target;
++			}
++			ret = s5pv210_verify_bch40_page(chip, nand_page,
++							page_data, NULL,
++							verify, NULL, NULL);
++			if (ret) {
++				dev_err(host->dev,
++					"kernel PEB %d page %u readback failed: %d\n",
++					peb, nand_page, ret);
++				goto deselect_target;
++			}
++			if (first_written_peb < 0)
++				first_written_peb = peb;
++			last_written_peb = peb;
++			block_offset += count;
++			offset += count;
++		}
++	}
++
++	dev_info(host->dev,
++		 "updated zImage kernel in PEBs %d-%d (%zu bytes)\n",
++		 first_written_peb, last_written_peb, length);
++	ret = 0;
++
++deselect_target:
++	if (target_selected)
++		nand_deselect_target(chip);
++free_buffers:
++	kfree(oob_verify);
++	kfree(verify);
++	kfree(page_data);
++	return ret;
++}
++
++static int s5pv210_controller_init(struct s5pv210_nand *host)
++{
++	u32 value;
++
++	value = readl(S5P_CLK_GATE_IP1) | S5PV210_NAND_CLOCK_GATE;
++	writel(value, S5P_CLK_GATE_IP1);
++
++	value = readl(host->regs + S5PV210_NFCONF);
++	value &= ~S5PV210_NAND_TIMING_MASK;
++	value |= S5PV210_NAND_TIMING_SLOW | S5PV210_NFCONF_ADDR_CYCLE;
++	writel(value, host->regs + S5PV210_NFCONF);
++
++	value = readl(host->regs + S5PV210_NFCONT);
++	if (IS_ENABLED(CONFIG_MTD_WRITE) ||
++	    IS_ENABLED(CONFIG_NAND_S5PV210_BOOT_WRITE) ||
++	    IS_ENABLED(CONFIG_NAND_S5PV210_ENV_WRITE) ||
++	    IS_ENABLED(CONFIG_NAND_S5PV210_KERNEL_WRITE) ||
++	    IS_ENABLED(CONFIG_NAND_S5PV210_ROOTFS_WRITE)) {
++		if (value & S5PV210_NFCONT_LOCK_TIGHT) {
++			dev_err(host->dev,
++				"refusing NAND write test: LockTight is active\n");
++			return -EPERM;
++		}
++		value &= ~S5PV210_NFCONT_LOCK;
++	}
++	value |= S5PV210_NFCONT_CS_MASK | S5PV210_NFCONT_ECC_LOCK |
++		 S5PV210_NFCONT_ENABLE;
++	writel(value, host->regs + S5PV210_NFCONT);
++
++	return 0;
++}
++
++static int s5pv210_ooblayout_ecc(struct mtd_info *mtd, int section,
++				struct mtd_oob_region *region)
++{
++	if (section == 0) {
++		region->offset = S5PV210_BCH40_DATA_OFFSET;
++		region->length = (S5PV210_NAND_PAGE_SIZE / S5PV210_BCH40_STEP) *
++				 S5PV210_BCH40_DATA_BYTES;
++		return 0;
++	}
++	if (section == 1) {
++		region->offset = S5PV210_BCH40_TAG_OFFSET;
++		region->length = S5PV210_BCH40_TAG_BYTES;
++		return 0;
++	}
++	return -ERANGE;
++}
++
++static int s5pv210_ooblayout_free(struct mtd_info *mtd, int section,
++				 struct mtd_oob_region *region)
++{
++	if (section != 0)
++		return -ERANGE;
++
++	region->offset = S5PV210_NAND_META_OFFSET;
++	region->length = S5PV210_NAND_META_SIZE;
++
++	return 0;
++}
++
++static const struct mtd_ooblayout_ops s5pv210_ooblayout_ops = {
++	.ecc = s5pv210_ooblayout_ecc,
++	.free = s5pv210_ooblayout_free,
++};
++
++static int s5pv210_apply_errors(u8 *data, unsigned int length,
++			      unsigned int count, const u32 *locations,
++			      const u32 *patterns)
++{
++	unsigned int index, position;
++	u8 pattern;
++
++	if (count > S5PV210_NAND_ECC_STRENGTH)
++		return -EBADMSG;
++
++	for (index = 0; index < count; index++) {
++		position = (locations[index / 2] >> ((index % 2) * 16)) & 0x3ff;
++		pattern = patterns[index / 4] >> ((index % 4) * 8);
++		if (position < length)
++			data[position] ^= pattern;
++	}
++
++	return count;
++}
++
++
++static int s5pv210_decode_chunk(struct nand_chip *chip, unsigned int column,
++				u8 *data, unsigned int length, u8 *parity)
++{
++	struct s5pv210_nand *host = chip->priv;
++	u32 locations[8] = { 0 }, patterns[4] = { 0 };
++	u32 value, status, count;
++	uint64_t start;
++	unsigned int index;
++	int ret;
++
++	ret = nand_change_read_column_op(chip, column, NULL, 0, false);
++	if (ret)
++		return ret;
++
++	value = readl(host->regs + S5PV210_NFCONF) | S5PV210_NFCONF_EXT_ECC;
++	writel(value, host->regs + S5PV210_NFCONF);
++	writel(((length - 1) << 16) | 5, host->regs + S5PV210_NFECCCONF);
++
++	value = readl(host->regs + S5PV210_NFECCCONT);
++	value &= ~S5PV210_NFECCCONT_ENCODE;
++	writel(value, host->regs + S5PV210_NFECCCONT);
++	writel(S5PV210_NFSTAT_CLEAR, host->regs + S5PV210_NFSTAT);
++	writel(S5PV210_NFECCSTAT_DECODE_DONE | S5PV210_NFECCSTAT_ENCODE_DONE,
++	       host->regs + S5PV210_NFECCSTAT);
++
++	value = readl(host->regs + S5PV210_NFCONT);
++	writel(value & ~S5PV210_NFCONT_ECC_LOCK, host->regs + S5PV210_NFCONT);
++	value = readl(host->regs + S5PV210_NFECCCONT);
++	writel(value | S5PV210_NFECCCONT_INIT, host->regs + S5PV210_NFECCCONT);
++
++	ret = nand_read_data_op(chip, data, length, false, false);
++	if (!ret) {
++		for (index = 0; index < S5PV210_NAND_ECC_SLOT; index++)
++			writeb(parity[index], host->regs + S5PV210_NFDATA);
++	}
++
++	value = readl(host->regs + S5PV210_NFCONT);
++	writel(value | S5PV210_NFCONT_ECC_LOCK, host->regs + S5PV210_NFCONT);
++	if (ret)
++		return ret;
++
++	start = get_time_ns();
++	do {
++		status = readl(host->regs + S5PV210_NFECCSTAT);
++		if ((status & S5PV210_NFECCSTAT_DECODE_DONE) &&
++		    !(status & S5PV210_NFECCSTAT_BUSY))
++			break;
++	} while (!is_timeout(start, 100 * MSECOND));
++
++	if (!(status & S5PV210_NFECCSTAT_DECODE_DONE) ||
++	    (status & S5PV210_NFECCSTAT_BUSY))
++		return -ETIMEDOUT;
++
++	writel(S5PV210_NFECCSTAT_DECODE_DONE, host->regs + S5PV210_NFECCSTAT);
++	count = readl(host->regs + S5PV210_NFECCSECSTAT) & 0x1f;
++
++	if ((status & S5PV210_NFECCSTAT_FREE) ||
++	    count > S5PV210_NAND_ECC_STRENGTH) {
++		ret = nand_check_erased_ecc_chunk(data, length, parity,
++				S5PV210_NAND_ECC_PARITY, NULL, 0,
++				S5PV210_NAND_ECC_STRENGTH);
++		if (ret >= 0)
++			return ret;
++	}
++
++	if (count > S5PV210_NAND_ECC_STRENGTH)
++		return -EBADMSG;
++
++	for (index = 0; index < (count + 1) / 2; index++)
++		locations[index] = readl(host->regs + S5PV210_NFECCERL + index * 4);
++	for (index = 0; index < (count + 3) / 4; index++)
++		patterns[index] = readl(host->regs + S5PV210_NFECCERP + index * 4);
++
++	return s5pv210_apply_errors(data, length, count, locations, patterns);
++}
++
++static int s5pv210_read_raw_oob(struct nand_chip *chip, int page)
++{
++	struct mtd_info *mtd = nand_to_mtd(chip);
++	int ret;
++
++	ret = nand_read_oob_op(chip, page, 0, chip->oob_poi, mtd->oobsize);
++	if (ret)
++		return ret;
++
++	return s5pv210_dev_ready(chip) ? 0 : -ETIMEDOUT;
++}
++
++static int s5pv210_read_raw_page(struct nand_chip *chip, u8 *buf,
++				 int oob_required, int page)
++{
++	int ret;
++
++	ret = nand_read_page_raw(chip, buf, oob_required, page);
++	if (ret)
++		return ret;
++
++	return s5pv210_dev_ready(chip) ? 0 : -ETIMEDOUT;
++}
++
++static int s5pv210_read_oob(struct nand_chip *chip, int page)
++{
++	struct s5pv210_nand *host = chip->priv;
++	struct mtd_info *mtd = nand_to_mtd(chip);
++	int ret;
++
++	ret = s5pv210_read_raw_oob(chip, page);
++	if (ret)
++		return ret;
++
++	ret = s5pv210_bch40_decode_step(host->bch_tags,
++		chip->oob_poi + S5PV210_NAND_META_OFFSET, S5PV210_NAND_META_SIZE,
++		host->bch_tag_mask, chip->oob_poi + S5PV210_BCH40_TAG_OFFSET);
++	if (ret == -EBADMSG)
++		mtd->ecc_stats.failed++;
++	else if (ret >= 0)
++		mtd->ecc_stats.corrected += ret;
++
++	return ret;
++}
++
++static int s5pv210_read_page(struct nand_chip *chip, u8 *buf,
++			     int oob_required, int page)
++{
++	struct s5pv210_nand *host = chip->priv;
++	struct mtd_info *mtd = nand_to_mtd(chip);
++	unsigned int step, max_bitflips = 0;
++	int ret;
++
++	ret = s5pv210_read_raw_page(chip, buf, 1, page);
++	if (ret)
++		return ret;
++
++	if (s5pv210_all_ff_fast(buf, S5PV210_NAND_PAGE_SIZE) &&
++	    s5pv210_all_ff_fast(chip->oob_poi + S5PV210_NAND_META_OFFSET,
++				S5PV210_BCH40_TAG_OFFSET + S5PV210_BCH40_TAG_BYTES -
++				S5PV210_NAND_META_OFFSET))
++		return 0;
++
++	for (step = 0; step < S5PV210_NAND_PAGE_SIZE / S5PV210_BCH40_STEP; step++) {
++		ret = s5pv210_bch40_decode_step(host->bch_data,
++			buf + step * S5PV210_BCH40_STEP, S5PV210_BCH40_STEP,
++			host->bch_data_mask,
++			chip->oob_poi + S5PV210_BCH40_DATA_OFFSET +
++			step * S5PV210_BCH40_DATA_BYTES);
++		if (ret == -EBADMSG) {
++			mtd->ecc_stats.failed++;
++		} else if (ret < 0) {
++			return ret;
++		} else {
++			mtd->ecc_stats.corrected += ret;
++			if ((unsigned int)ret > max_bitflips)
++				max_bitflips = ret;
++		}
++	}
++
++	ret = s5pv210_bch40_decode_step(host->bch_tags,
++		chip->oob_poi + S5PV210_NAND_META_OFFSET, S5PV210_NAND_META_SIZE,
++		host->bch_tag_mask, chip->oob_poi + S5PV210_BCH40_TAG_OFFSET);
++	if (ret == -EBADMSG) {
++		mtd->ecc_stats.failed++;
++	} else if (ret < 0) {
++		return ret;
++	} else {
++		mtd->ecc_stats.corrected += ret;
++		if ((unsigned int)ret > max_bitflips)
++			max_bitflips = ret;
++	}
++
++	return max_bitflips;
++}
++
++static int s5pv210_block_bad(struct nand_chip *chip, loff_t offset)
++{
++	struct mtd_info *mtd = nand_to_mtd(chip);
++	u8 marker;
++	int page, ret;
++
++	offset &= ~((loff_t)mtd->erasesize - 1);
++	page = offset >> chip->page_shift;
++	ret = nand_read_oob_op(chip, page, 0, &marker, 1);
++	if (ret)
++		return ret;
++	if (!s5pv210_dev_ready(chip))
++		return -ETIMEDOUT;
++	if (hweight8(marker) < chip->badblockbits)
++		return 1;
++
++	page += mtd->erasesize / mtd->writesize - 1;
++	ret = nand_read_oob_op(chip, page, 0, &marker, 1);
++	if (ret)
++		return ret;
++	if (!s5pv210_dev_ready(chip))
++		return -ETIMEDOUT;
++
++	return hweight8(marker) < chip->badblockbits;
++}
++
++static int s5pv210_block_markbad_raw(struct nand_chip *chip, unsigned int peb)
++{
++	struct mtd_info *mtd = nand_to_mtd(chip);
++	static const u8 marker[S5PV210_NAND_META_OFFSET] = { 0x00, 0x00, 0x00, 0x00 };
++	unsigned int pages_per_peb = mtd->erasesize / mtd->writesize;
++	unsigned int first_page = peb * pages_per_peb;
++	unsigned int pages[2] = { first_page, first_page + pages_per_peb - 1 };
++	unsigned int i;
++	int ret = 0;
++
++	for (i = 0; i < ARRAY_SIZE(pages); i++) {
++		int err = nand_prog_page_begin_op(chip, pages[i], mtd->writesize,
++						  marker, sizeof(marker));
++		if (!err)
++			err = nand_prog_page_end_op(chip);
++		if (err && !ret)
++			ret = err;
++	}
++
++	return ret;
++}
++
++static int s5pv210_block_markbad(struct nand_chip *chip, loff_t offset)
++{
++	struct mtd_info *mtd = nand_to_mtd(chip);
++	unsigned int peb;
++
++	if (offset < 0 || (u64)offset >= mtd->size)
++		return -EINVAL;
++	peb = div_u64(offset, mtd->erasesize);
++	return s5pv210_block_markbad_raw(chip, peb);
++}
++
++static int s5pv210_write_page_forbidden(struct nand_chip *chip, const u8 *buf,
++					int oob_required, int page)
++{
++	return -EROFS;
++}
++
++static int s5pv210_write_oob_forbidden(struct nand_chip *chip, int page)
++{
++	return -EROFS;
++}
++
++static int s5pv210_markbad_forbidden(struct nand_chip *chip, loff_t offset)
++{
++	return -EROFS;
++}
++
++
++static int s5pv210_attach_chip(struct nand_chip *chip)
++{
++	struct s5pv210_nand *host = chip->priv;
++	struct nand_memory_organization *memorg = nanddev_get_memorg(&chip->base);
++	struct mtd_info *mtd = nand_to_mtd(chip);
++	u32 value;
++
++	if (chip->id.data[0] != S5PV210_NAND_SAMSUNG_ID ||
++	    chip->id.data[1] != S5PV210_NAND_DEVICE_ID || nand_is_slc(chip) ||
++	    mtd->writesize != S5PV210_NAND_PAGE_SIZE ||
++	    mtd->oobsize != S5PV210_NAND_OOB_SIZE ||
++	    mtd->erasesize != SZ_1M || mtd->size != SZ_4G ||
++	    memorg->pages_per_eraseblock != 128) {
++		dev_err(host->dev, "unsupported NAND ID %02x %02x %02x %02x %02x %02x\n",
++			chip->id.data[0], chip->id.data[1], chip->id.data[2],
++			chip->id.data[3], chip->id.data[4], chip->id.data[5]);
++		dev_err(host->dev, "size %llu, page %u, OOB %u\n",
++			(unsigned long long)mtd->size, mtd->writesize, mtd->oobsize);
++		dev_err(host->dev, "erase %u, pages/block %u\n",
++			mtd->erasesize, memorg->pages_per_eraseblock);
++		return -ENODEV;
++	}
++
++	value = readl(host->regs + S5PV210_NFCONF);
++	value &= ~S5PV210_NFCONF_PAGE_2K;
++	value |= S5PV210_NFCONF_MLC | S5PV210_NFCONF_EXT_ECC;
++	writel(value, host->regs + S5PV210_NFCONF);
++
++	{
++		int ret = s5pv210_bch40_codec_init(host);
++		if (ret) {
++			dev_err(host->dev, "failed to initialize BCH40 codec: %d\n", ret);
++			return ret;
++		}
++	}
++
++	chip->badblockbits = 4;
++	chip->ecc.mode = NAND_ECC_HW;
++	chip->ecc.algo = NAND_ECC_ALGO_BCH;
++	chip->ecc.size = S5PV210_BCH40_STEP;
++	chip->ecc.bytes = S5PV210_BCH40_DATA_BYTES;
++	chip->ecc.strength = S5PV210_BCH40_STRENGTH;
++	chip->ecc.read_page = s5pv210_read_page;
++	chip->ecc.read_page_raw = s5pv210_read_raw_page;
++	chip->ecc.read_oob = s5pv210_read_oob;
++	chip->ecc.read_oob_raw = s5pv210_read_raw_oob;
++	chip->ecc.write_page = IS_ENABLED(CONFIG_MTD_WRITE) ?
++		s5pv210_write_page : s5pv210_write_page_forbidden;
++	chip->ecc.write_page_raw = s5pv210_write_page_forbidden;
++	chip->ecc.write_oob = s5pv210_write_oob_forbidden;
++	chip->ecc.write_oob_raw = s5pv210_write_oob_forbidden;
++	mtd_set_ooblayout(mtd, &s5pv210_ooblayout_ops);
++
++	return 0;
++}
++
++static const struct nand_controller_ops s5pv210_controller_ops = {
++	.attach_chip = s5pv210_attach_chip,
++};
++
++static int s5pv210_nand_probe(struct device *dev)
++{
++	struct s5pv210_nand *host;
++	struct nand_chip *chip;
++	struct mtd_info *mtd;
++	struct resource *resource;
++	int ret;
++
++	host = kzalloc(sizeof(*host), GFP_KERNEL);
++	if (!host)
++		return -ENOMEM;
++
++	resource = dev_request_mem_resource(dev, 0);
++	if (IS_ERR(resource)) {
++		ret = PTR_ERR(resource);
++		goto free_host;
++	}
++
++	host->dev = dev;
++	host->regs = IOMEM(resource->start);
++	chip = &host->chip;
++	chip->priv = host;
++	nand_controller_init(&host->controller);
++	host->controller.ops = &s5pv210_controller_ops;
++	chip->controller = &host->controller;
++	chip->options = NAND_SKIP_BBTSCAN | NAND_KEEP_TIMINGS |
++			NAND_NO_SUBPAGE_WRITE | NAND_WAIT_TCCS;
++	if (!IS_ENABLED(CONFIG_MTD_WRITE))
++		chip->options |= NAND_ROM;
++	chip->legacy.IO_ADDR_R = host->regs + S5PV210_NFDATA;
++	chip->legacy.IO_ADDR_W = host->regs + S5PV210_NFDATA;
++	chip->legacy.cmd_ctrl = s5pv210_cmd_ctrl;
++	chip->legacy.select_chip = s5pv210_select_chip;
++	chip->legacy.dev_ready = s5pv210_dev_ready;
++	chip->legacy.read_byte = s5pv210_read_byte;
++	chip->legacy.read_buf = s5pv210_read_buf;
++	chip->legacy.write_buf =
++		(IS_ENABLED(CONFIG_MTD_WRITE) ||
++		 IS_ENABLED(CONFIG_NAND_S5PV210_BOOT_WRITE) ||
++		 IS_ENABLED(CONFIG_NAND_S5PV210_ENV_WRITE) ||
++		 IS_ENABLED(CONFIG_NAND_S5PV210_KERNEL_WRITE) ||
++		 IS_ENABLED(CONFIG_CMD_NAND_S5PV210_LLF)) ?
++		s5pv210_write_buf : s5pv210_write_forbidden;
++	chip->legacy.block_bad = s5pv210_block_bad;
++	chip->legacy.block_markbad = IS_ENABLED(CONFIG_MTD_WRITE) ?
++		s5pv210_block_markbad : s5pv210_markbad_forbidden;
++	chip->legacy.chip_delay = 50;
++
++	mtd = nand_to_mtd(chip);
++	mtd->dev.parent = dev;
++	mtd->no_auto_bb = true;
++	ret = s5pv210_controller_init(host);
++	if (ret)
++		goto free_host;
++
++	ret = nand_scan(chip, 1);
++	if (ret) {
++		dev_err(dev, "scan failed %d\n", ret);
++		dev_err(dev, "ID: %02x %02x %02x %02x %02x %02x %02x %02x\n",
++			chip->id.data[0], chip->id.data[1], chip->id.data[2],
++			chip->id.data[3], chip->id.data[4], chip->id.data[5],
++			chip->id.data[6], chip->id.data[7]);
++		goto free_host;
++	}
++
++	if ((mtd->flags & MTD_WRITEABLE) &&
++	    !IS_ENABLED(CONFIG_MTD_WRITE)) {
++		ret = -EROFS;
++		goto cleanup_nand;
++	}
++
++
++	ret = add_mtd_nand_device(mtd, "nand");
++	if (ret)
++		goto cleanup_nand;
++
++	dev_add_param_uint32_ro(&mtd->dev, "ecc.corrected",
++				&mtd->ecc_stats.corrected, "%u");
++	dev_add_param_uint32_ro(&mtd->dev, "ecc.failed",
++				&mtd->ecc_stats.failed, "%u");
++
++	dev_info(dev, "ID %02x %02x %02x %02x %02x %02x, BCH40/1024 %s\n",
++		 chip->id.data[0], chip->id.data[1], chip->id.data[2],
++		 chip->id.data[3], chip->id.data[4], chip->id.data[5],
++		 IS_ENABLED(CONFIG_MTD_WRITE) ? "read-write" : "read-only");
++	return 0;
++
++cleanup_nand:
++	nand_cleanup(chip);
++free_host:
++	s5pv210_bch40_codec_free(host);
++	free(host);
++	return ret;
++}
++
++static struct driver s5pv210_nand_driver = {
++	.name = "s5pv210-nand",
++	.probe = s5pv210_nand_probe,
++};
++device_platform_driver(s5pv210_nand_driver);
++
++#ifdef CONFIG_CMD_NAND_S5PV210_LLF
++#define S5PV210_LLF_TOTAL_PEBS		4096U
++#define S5PV210_LLF_PAGES_PER_PEB	128U
++#define S5PV210_LLF_MAX_DATA_BF		16U
++#define S5PV210_LLF_MAX_TAG_BF		6U
++
++struct s5pv210_llf_stats {
++	unsigned int tested;
++	unsigned int good;
++	unsigned int bad_preserved;
++	unsigned int newly_marked_bad;
++	unsigned int rehabilitated;
++	unsigned int max_data_bf;
++	unsigned int max_tag_bf;
++	unsigned int bad_count;
++	u16 bad_pebs[S5PV210_LLF_TOTAL_PEBS];
++};
++
++static const u8 s5pv210_llf_sample_pages[] = { 0, 1, 62, 65, 126, 127 };
++
++static void s5pv210_llf_fill_pattern(unsigned int peb, unsigned int page,
++				     u8 *data, u8 *tags)
++{
++	u32 state = 0x4C4C4600U ^ (peb * 0x9E3779B9U) ^ (page * 0x85EBCA6BU);
++	unsigned int i;
++
++	for (i = 0; i < S5PV210_NAND_PAGE_SIZE; i += 4) {
++		state ^= state << 13;
++		state ^= state >> 17;
++		state ^= state << 5;
++		data[i + 0] = state & 0xff;
++		data[i + 1] = (state >> 8) & 0xff;
++		data[i + 2] = (state >> 16) & 0xff;
++		data[i + 3] = (state >> 24) & 0xff;
++	}
++	for (i = 0; i < S5PV210_NAND_META_SIZE; i += 4) {
++		state ^= state << 13;
++		state ^= state >> 17;
++		state ^= state << 5;
++		tags[i + 0] = state & 0xff;
++		tags[i + 1] = (state >> 8) & 0xff;
++		tags[i + 2] = (state >> 16) & 0xff;
++		tags[i + 3] = (state >> 24) & 0xff;
++	}
++}
++
++static int s5pv210_llf_erase_peb(struct nand_chip *chip, unsigned int peb)
++{
++	struct s5pv210_nand *host = chip->priv;
++	u32 nfstat;
++	u8 status;
++	int ret;
++
++	ret = nand_erase_op(chip, peb);
++	if (ret)
++		return ret;
++	nfstat = readl(host->regs + S5PV210_NFSTAT);
++	if (nfstat & S5PV210_NFSTAT_ILLEGAL_ACCESS)
++		return -EACCES;
++	ret = nand_status_op(chip, &status);
++	if (ret)
++		return ret;
++	return (status & NAND_STATUS_FAIL) ? -EIO : 0;
++}
++
++static bool s5pv210_llf_buf_erased(const u8 *buf, size_t len)
++{
++	size_t i;
++
++	for (i = 0; i < len; i++)
++		if (buf[i] != 0xff)
++			return false;
++	return true;
++}
++
++static int s5pv210_llf_check_erased_pages(struct nand_chip *chip,
++					  unsigned int peb, bool full,
++					  u8 *verify)
++{
++	struct mtd_info *mtd = nand_to_mtd(chip);
++	unsigned int first_page = peb * S5PV210_LLF_PAGES_PER_PEB;
++	unsigned int p, step = full ? 1 : (S5PV210_LLF_PAGES_PER_PEB - 1);
++	int ret;
++
++	for (p = 0; p < S5PV210_LLF_PAGES_PER_PEB; p += step) {
++		ret = s5pv210_read_raw_page(chip, verify, 1, first_page + p);
++		if (ret)
++			return ret;
++		if (!s5pv210_llf_buf_erased(verify, mtd->writesize) ||
++		    !s5pv210_llf_buf_erased(chip->oob_poi, mtd->oobsize))
++			return -EIO;
++	}
++	return 0;
++}
++
++static int s5pv210_llf_qualify_peb(struct nand_chip *chip, unsigned int peb,
++				   bool scrub, bool full, u8 *data_buf,
++				   u8 *verify_buf,
++				   struct s5pv210_llf_stats *stats)
++{
++	struct mtd_info *mtd = nand_to_mtd(chip);
++	u8 tags[S5PV210_NAND_META_SIZE];
++	unsigned int first_page = peb * S5PV210_LLF_PAGES_PER_PEB;
++	unsigned int i, count;
++	bool was_bad, do_full;
++	int ret;
++
++	ret = s5pv210_block_bad(chip, (loff_t)peb * mtd->erasesize);
++	if (ret < 0)
++		return ret;
++	was_bad = ret > 0;
++	if (was_bad && !scrub) {
++		stats->bad_preserved++;
++		if (stats->bad_count < S5PV210_LLF_TOTAL_PEBS)
++			stats->bad_pebs[stats->bad_count++] = peb;
++		return 0;
++	}
++
++	stats->tested++;
++	do_full = full || was_bad;
++
++	/* Phase 1: erase + strict 0xFF check */
++	ret = s5pv210_llf_erase_peb(chip, peb);
++	if (ret)
++		goto mark_bad;
++	ret = s5pv210_llf_check_erased_pages(chip, peb, do_full, verify_buf);
++	if (ret)
++		goto mark_bad;
++
++	/* Phase 2: program selected pages with BCH40/1KiB + BCH16-tags */
++	count = do_full ? S5PV210_LLF_PAGES_PER_PEB :
++			  ARRAY_SIZE(s5pv210_llf_sample_pages);
++	for (i = 0; i < count; i++) {
++		unsigned int p = do_full ? i : s5pv210_llf_sample_pages[i];
++
++		s5pv210_llf_fill_pattern(peb, p, data_buf, tags);
++		memset(chip->oob_poi, 0xff, mtd->oobsize);
++		memcpy(chip->oob_poi + S5PV210_NAND_META_OFFSET, tags,
++		       sizeof(tags));
++		ret = s5pv210_write_page(chip, data_buf, 1, first_page + p);
++		if (ret)
++			goto mark_bad;
++	}
++
++	/* Read back after programming all selected pages (catches paired-page disturb) */
++	for (i = 0; i < count; i++) {
++		unsigned int p = do_full ? i : s5pv210_llf_sample_pages[i];
++		unsigned int data_bf = 0, tag_bf = 0;
++
++		s5pv210_llf_fill_pattern(peb, p, data_buf, tags);
++		ret = s5pv210_verify_bch40_page(chip, first_page + p,
++						data_buf, tags, verify_buf,
++						&data_bf, &tag_bf);
++		if (ret || data_bf > S5PV210_LLF_MAX_DATA_BF ||
++		    tag_bf > S5PV210_LLF_MAX_TAG_BF)
++			goto mark_bad;
++		if (data_bf > stats->max_data_bf)
++			stats->max_data_bf = data_bf;
++		if (tag_bf > stats->max_tag_bf)
++			stats->max_tag_bf = tag_bf;
++	}
++
++	/* Phase 3: final clean re-erase to leave block empty (0xFF) */
++	ret = s5pv210_llf_erase_peb(chip, peb);
++	if (ret)
++		goto mark_bad;
++	ret = s5pv210_llf_check_erased_pages(chip, peb, false, verify_buf);
++	if (ret)
++		goto mark_bad;
++
++	stats->good++;
++	if (was_bad) {
++		stats->rehabilitated++;
++		printf("LLF: PEB %u rehabilitated (passed 128-page BCH40 qualification)\n", peb);
++	}
++	return 0;
++
++mark_bad:
++	s5pv210_llf_erase_peb(chip, peb);
++	s5pv210_block_markbad_raw(chip, peb);
++	if (was_bad)
++		stats->bad_preserved++;
++	else
++		stats->newly_marked_bad++;
++	if (stats->bad_count < S5PV210_LLF_TOTAL_PEBS)
++		stats->bad_pebs[stats->bad_count++] = peb;
++	printf("LLF: PEB %u FAILED qualification -> marked bad (OOB[0..3]=0x00 on pages 0 & 127)\n",
++	       peb);
++	return 0;
++}
++
++static bool s5pv210_llf_confirm(unsigned int first, unsigned int count,
++				bool scrub, bool full)
++{
++	char buf[8];
++	int i = 0, ch;
++
++	printf("WARNING: DESTRUCTIVE NAND Low Level Format on PEBs %u..%u (%u MiB)\n",
++	       first, first + count - 1, count);
++	printf("  Mode: %s, %s\n",
++	       scrub ? "SCRUB (re-tests bad blocks with 128 pages; factory-bad risk!)" :
++		       "normal (preserves existing bad blocks)",
++	       full ? "FULL (128 pages/PEB)" : "sampled (6 pages/PEB, 128 on --scrub)");
++	printf("Type YES and press Enter to proceed: ");
++	while (i < (int)sizeof(buf) - 1) {
++		ch = getchar();
++		if (ch == '\r' || ch == '\n') {
++			putchar('\n');
++			break;
++		}
++		if (ch == 3) {
++			printf("^C\n");
++			return false;
++		}
++		if (ch >= 0x20 && ch < 0x7f) {
++			putchar(ch);
++			buf[i++] = ch;
++		}
++	}
++	buf[i] = '\0';
++	return strcmp(buf, "YES") == 0;
++}
++
++static int do_nand_s5pv210_llf(int argc, char *argv[])
++{
++	static const u8 expected_id[6] = { 0xec, 0xd7, 0x94, 0x7a, 0x54, 0x43 };
++	struct cdev *cdev;
++	struct mtd_info *mtd;
++	struct nand_chip *chip;
++	struct s5pv210_nand *host;
++	struct s5pv210_llf_stats *stats;
++	u8 *data_buf = NULL, *verify_buf = NULL;
++	unsigned int first = 0, count = 0, i;
++	bool scrub = false, full = false, have_count = false;
++	u32 nfcont;
++	int ret = 0;
++
++	for (i = 1; i < (unsigned int)argc; i++) {
++		if (!strcmp(argv[i], "--scrub") || !strcmp(argv[i], "-S")) {
++			scrub = true;
++		} else if (!strcmp(argv[i], "--full") || !strcmp(argv[i], "-F")) {
++			full = true;
++		} else if (!strcmp(argv[i], "-s") && i + 1 < (unsigned int)argc) {
++			first = simple_strtoul(argv[++i], NULL, 0);
++		} else if (!strcmp(argv[i], "-c") && i + 1 < (unsigned int)argc) {
++			count = simple_strtoul(argv[++i], NULL, 0);
++			have_count = true;
++		} else {
++			return COMMAND_ERROR_USAGE;
++		}
++	}
++
++	if (bootsource_get() != BOOTSOURCE_MMC || bootsource_get_instance() != 0) {
++		printf("LLF refused: must boot from SD (mmc0) to format NAND safely.\n");
++		return -EPERM;
++	}
++
++	if (first >= S5PV210_LLF_TOTAL_PEBS)
++		return -EINVAL;
++	if (!have_count)
++		count = S5PV210_LLF_TOTAL_PEBS - first;
++	if (!count || count > S5PV210_LLF_TOTAL_PEBS - first)
++		return -EINVAL;
++
++	cdev = cdev_by_name("nand0");
++	if (!cdev || !cdev->mtd) {
++		printf("LLF: /dev/nand0 not found\n");
++		return -ENODEV;
++	}
++	mtd = cdev->mtd;
++	chip = mtd_to_nand(mtd);
++	host = chip->priv;
++
++	if (memcmp(chip->id.data, expected_id, sizeof(expected_id)) ||
++	    mtd->size != SZ_4G || mtd->erasesize != SZ_1M ||
++	    mtd->writesize != S5PV210_NAND_PAGE_SIZE ||
++	    mtd->oobsize != S5PV210_NAND_OOB_SIZE) {
++		printf("LLF refused: unexpected NAND ID or geometry.\n");
++		return -ENODEV;
++	}
++
++	nfcont = readl(host->regs + S5PV210_NFCONT);
++	if (nfcont & S5PV210_NFCONT_LOCK_TIGHT) {
++		printf("LLF refused: NAND LockTight is set.\n");
++		return -EACCES;
++	}
++	if (nfcont & S5PV210_NFCONT_LOCK)
++		writel(nfcont & ~S5PV210_NFCONT_LOCK, host->regs + S5PV210_NFCONT);
++
++	if (!s5pv210_llf_confirm(first, count, scrub, full)) {
++		printf("LLF aborted.\n");
++		return -ECANCELED;
++	}
++
++	stats = xzalloc(sizeof(*stats));
++	data_buf = malloc(mtd->writesize);
++	verify_buf = malloc(mtd->writesize);
++	if (!stats || !data_buf || !verify_buf) {
++		ret = -ENOMEM;
++		goto out_free;
++	}
++
++	nand_select_target(chip, 0);
++	for (i = 0; i < count; i++) {
++		unsigned int peb = first + i;
++
++		if (ctrlc()) {
++			printf("\nLLF interrupted cleanly before PEB %u.\n", peb);
++			ret = -EINTR;
++			break;
++		}
++		ret = s5pv210_llf_qualify_peb(chip, peb, scrub, full,
++					      data_buf, verify_buf, stats);
++		if (ret) {
++			printf("LLF aborted on controller error at PEB %u: %d\n", peb, ret);
++			break;
++		}
++		if ((i + 1) % 64 == 0 || i + 1 == count)
++			printf("LLF progress: %u/%u (good=%u bad_kept=%u new_bad=%u rehab=%u)\n",
++			       i + 1, count, stats->good, stats->bad_preserved,
++			       stats->newly_marked_bad, stats->rehabilitated);
++	}
++	nand_deselect_target(chip);
++
++	printf("LLF summary: tested=%u good=%u bad_preserved=%u newly_marked_bad=%u rehabilitated=%u\n",
++	       stats->tested, stats->good, stats->bad_preserved,
++	       stats->newly_marked_bad, stats->rehabilitated);
++	printf("LLF max bitflips: data=%u/40 tags=%u/16; total bad PEBs in range=%u\n",
++	       stats->max_data_bf, stats->max_tag_bf, stats->bad_count);
++	if (stats->bad_count) {
++		printf("Bad PEBs:");
++		for (i = 0; i < stats->bad_count; i++)
++			printf(" %u", stats->bad_pebs[i]);
++		printf("\n");
++	}
++
++out_free:
++	free(verify_buf);
++	free(data_buf);
++	free(stats);
++	return ret;
++}
++
++BAREBOX_CMD_HELP_START(nand_s5pv210_llf)
++BAREBOX_CMD_HELP_TEXT("Low Level Format with per-PEB erase, 0xFF and BCH40 qualification.")
++BAREBOX_CMD_HELP_TEXT("Requires SD boot (mmc0) and interactive confirmation.")
++BAREBOX_CMD_HELP_OPT("-s FIRST", "first PEB index (default 0)")
++BAREBOX_CMD_HELP_OPT("-c COUNT", "number of PEBs (default to end of NAND)")
++BAREBOX_CMD_HELP_OPT("--scrub / -S", "re-test already-bad PEBs (128-page qualification)")
++BAREBOX_CMD_HELP_OPT("--full / -F", "test all 128 pages on every PEB")
++BAREBOX_CMD_HELP_END
++
++BAREBOX_CMD_START(nand_s5pv210_llf)
++	.cmd = do_nand_s5pv210_llf,
++	BAREBOX_CMD_DESC("S5PV210 MLC NAND Low Level Format and bad-block qualification")
++	BAREBOX_CMD_OPTS("[-s FIRST] [-c COUNT] [--scrub] [--full]")
++	BAREBOX_CMD_GROUP(CMD_GRP_HWMANIP)
++	BAREBOX_CMD_HELP(cmd_nand_s5pv210_llf_help)
++BAREBOX_CMD_END
++
++static int do_nand_s5pv210_markbad(int argc, char *argv[])
++{
++	static const u8 expected_id[6] = { 0xec, 0xd7, 0x94, 0x7a, 0x54, 0x43 };
++	struct cdev *cdev;
++	struct mtd_info *mtd;
++	struct nand_chip *chip;
++	struct s5pv210_nand *host;
++	unsigned int peb;
++	u32 nfcont;
++	int ret;
++
++	if (argc != 2)
++		return COMMAND_ERROR_USAGE;
++	if (bootsource_get() != BOOTSOURCE_MMC || bootsource_get_instance() != 0) {
++		printf("markbad refused: requires SD boot (mmc0).\n");
++		return -EPERM;
++	}
++	peb = simple_strtoul(argv[1], NULL, 0);
++	if (peb >= S5PV210_LLF_TOTAL_PEBS)
++		return -EINVAL;
++
++	cdev = cdev_by_name("nand0");
++	if (!cdev || !cdev->mtd)
++		return -ENODEV;
++	mtd = cdev->mtd;
++	chip = mtd_to_nand(mtd);
++	host = chip->priv;
++	if (memcmp(chip->id.data, expected_id, sizeof(expected_id)))
++		return -ENODEV;
++
++	nfcont = readl(host->regs + S5PV210_NFCONT);
++	if (nfcont & S5PV210_NFCONT_LOCK_TIGHT)
++		return -EACCES;
++	if (nfcont & S5PV210_NFCONT_LOCK)
++		writel(nfcont & ~S5PV210_NFCONT_LOCK, host->regs + S5PV210_NFCONT);
++
++	nand_select_target(chip, 0);
++	ret = s5pv210_block_markbad_raw(chip, peb);
++	if (!ret)
++		ret = s5pv210_block_bad(chip, (loff_t)peb * mtd->erasesize) > 0 ? 0 : -EIO;
++	nand_deselect_target(chip);
++	printf("PEB %u markbad: %s (%d)\n", peb, ret ? "FAILED" : "OK", ret);
++	return ret;
++}
++
++BAREBOX_CMD_START(nand_s5pv210_markbad)
++	.cmd = do_nand_s5pv210_markbad,
++	BAREBOX_CMD_DESC("explicitly mark a S5PV210 NAND PEB as bad (SD boot only)")
++	BAREBOX_CMD_OPTS("PEB")
++	BAREBOX_CMD_GROUP(CMD_GRP_HWMANIP)
++BAREBOX_CMD_END
++#endif
+\ No newline at end of file
+--- a/drivers/mtd/nand/nand_samsung.c	2026-12-26 21:58:21.709168755 +0100
++++ b/drivers/mtd/nand/nand_samsung.c	2026-12-26 21:58:27.246945252 +0100
+@@ -61,12 +61,9 @@
+ 
+ 		/* Get blocksize */
+ 		extid >>= 2;
+-		memorg->pages_per_eraseblock = (128 * 1024) <<
+-					       (((extid >> 1) & 0x04) |
+-						(extid & 0x03)) /
+-					       memorg->pagesize;
+ 		mtd->erasesize = (128 * 1024) <<
+ 				 (((extid >> 1) & 0x04) | (extid & 0x03));
++		memorg->pages_per_eraseblock = mtd->erasesize / memorg->pagesize;
+ 
+ 		/* Extract ECC requirements from 5th id byte*/
+ 		extid = (chip->id.data[4] >> 4) & 0x07;
+--- a/drivers/mtd/partition.c	2026-12-26 21:58:21.712474103 +0100
++++ b/drivers/mtd/partition.c	2026-12-26 21:58:27.250504954 +0100
+@@ -150,7 +150,7 @@
+ 	return res;
+ }
+ 
+-struct mtd_info *mtd_add_partition(struct mtd_info *mtd, off_t offset,
++struct mtd_info *mtd_add_partition(struct mtd_info *mtd, loff_t offset,
+ 		uint64_t size, unsigned long flags, const char *name)
+ {
+ 	struct mtd_info *part;
+@@ -171,6 +171,7 @@
+ 	part->ooblayout = mtd->ooblayout;
+ 	part->ecc_strength = mtd->ecc_strength;
+ 	part->subpage_sft = mtd->subpage_sft;
++	part->no_auto_bb = mtd->no_auto_bb;
+ 	part->cdev.flags = flags;
+ 
+ 	if (mtd->numeraseregions > 1) {
+--- a/include/linux/mtd/mtd.h	2026-12-26 21:58:23.765073378 +0100
++++ b/include/linux/mtd/mtd.h	2026-12-26 21:58:27.255561138 +0100
+@@ -229,6 +229,7 @@
+ 	struct cdev cdev;
+ 
+ 	struct cdev *cdev_bb;
++	bool no_auto_bb;
+ 
+ 	struct param_d param_size;
+ 	char *size_str;
+@@ -349,7 +350,7 @@
+ 	struct list_head list;
+ };
+ 
+-struct mtd_info *mtd_add_partition(struct mtd_info *mtd, off_t offset,
++struct mtd_info *mtd_add_partition(struct mtd_info *mtd, loff_t offset,
+ 		uint64_t size, unsigned long flags, const char *name);
+ int mtd_del_partition(struct mtd_info *mtd);
+ 
+--- a/include/linux/mtd/nand_s5pv210.h	1970-01-01 01:00:00.000000000 +0100
++++ b/include/linux/mtd/nand_s5pv210.h	2026-12-26 21:58:27.345628134 +0100
+@@ -0,0 +1,14 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __LINUX_MTD_NAND_S5PV210_H
++#define __LINUX_MTD_NAND_S5PV210_H
++
++#include <linux/mtd/mtd.h>
++
++int s5pv210_nand_write_boot_image(struct mtd_info *mtd, const void *image,
++				  size_t length);
++int s5pv210_nand_write_env_image(struct mtd_info *mtd, const void *image,
++				 size_t length);
++int s5pv210_nand_write_kernel_image(struct mtd_info *mtd, const void *image,
++				    size_t length);
++
++#endif
+--- a/include/linux/mtd/partitions.h	2026-12-26 21:58:23.766695130 +0100
++++ b/include/linux/mtd/partitions.h	2026-12-26 21:58:27.265684793 +0100
+@@ -107,7 +107,7 @@
+ 	module_driver(__mtd_part_parser, register_mtd_parser, \
+ 		      deregister_mtd_parser)
+ 
+-struct mtd_info *mtd_add_partition(struct mtd_info *mtd, off_t offset,
++struct mtd_info *mtd_add_partition(struct mtd_info *mtd, loff_t offset,
+ 		uint64_t size, unsigned long flags, const char *name);
+ int mtd_del_partition(struct mtd_info *part);
+ uint64_t mtd_get_device_size(const struct mtd_info *mtd);
+--- a/lib/Makefile	2026-12-26 21:58:23.824164252 +0100
++++ b/lib/Makefile	2026-12-27 17:25:49.102035665 +0100
+@@ -94,3 +94,5 @@
+ 	$(eval CFLAGS_$(file:%.o=%.pbl.o) = -I $(srctree)/scripts/dtc/libfdt))
+ 
+ obj-pbl-$(CONFIG_LIBFDT) += $(libfdt_files)
++
++CFLAGS_bch.o := -O2
+--- a/scripts/s5p_cksum.c	2026-12-26 21:58:23.940334331 +0100
++++ b/scripts/s5p_cksum.c	2026-12-26 21:58:27.268617426 +0100
+@@ -64,13 +64,14 @@
+ 	if (! safe_fwrite(buf, bufsize, output))
+ 		return 4;
+ 	/* Copy the rest of file */
+-	while (! feof(input)) {
+-		rd = safe_fread(buf, bufsize, input);
+-		if (! rd)
+-			return 4;
++	while ((rd = fread(buf, 1, bufsize, input)) > 0) {
+ 		if (! safe_fwrite(buf, rd, output))
+ 			return 4;
+ 	}
++	if (ferror(input)) {
++		fprintf(stderr, "Error reading file: %s\n", strerror(errno));
++		return 4;
++	}
+ 	return 0;
+ }
+ 
