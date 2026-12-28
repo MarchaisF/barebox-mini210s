@@ -460,8 +460,8 @@
  obj-$(CONFIG_MACH_MX23EVK)			+= freescale-mx23-evk/
  obj-$(CONFIG_MACH_MX28EVK)			+= freescale-mx28-evk/
 --- a/arch/arm/configs/friendlyarm_mini210s_defconfig	1970-01-01 01:00:00.000000000 +0100
-+++ b/arch/arm/configs/friendlyarm_mini210s_defconfig	2026-12-27 13:10:16.530657116 +0100
-@@ -0,0 +1,75 @@
++++ b/arch/arm/configs/friendlyarm_mini210s_defconfig	2026-12-28 01:11:47.684057338 +0100
+@@ -0,0 +1,77 @@
 +CONFIG_ARCH_S5PCxx=y
 +CONFIG_MACH_MINI210S=y
 +CONFIG_TEXT_BASE=0x23e00000
@@ -537,6 +537,8 @@
 +CONFIG_MCI_STARTUP=y
 +CONFIG_BOOTM_VERBOSE=y
 +CONFIG_BOOTM_SHOW_TYPE=y
++CONFIG_CMD_TIMEOUT=y
++CONFIG_CMD_SLEEP=y
 --- a/arch/arm/cpu/lowlevel.S	2026-12-26 21:58:21.160821320 +0100
 +++ b/arch/arm/cpu/lowlevel.S	2026-12-26 21:58:27.191919231 +0100
 @@ -14,8 +14,10 @@
