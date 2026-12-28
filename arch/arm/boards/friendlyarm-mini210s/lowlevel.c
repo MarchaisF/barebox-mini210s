@@ -95,6 +95,14 @@ static void __bare_init mini210s_init_dram_ddr2(void)
 	uint32_t lock;
 	int i;
 
+	/* Set DDR2 pin drive strength (MP1_0..8DRV and MP2_0..8DRV) to max 4x */
+	for (i = 0x3cc; i <= 0x4ac; i += 0x20)
+		writel(0x0000ffff, IOMEM(S3C_GPIO_BASE + i));
+	writel(0x00003fff, IOMEM(S3C_GPIO_BASE + 0x4cc));
+	for (i = 0x4ec; i <= 0x5cc; i += 0x20)
+		writel(0x0000ffff, IOMEM(S3C_GPIO_BASE + i));
+	writel(0x00003fff, IOMEM(S3C_GPIO_BASE + 0x5ec));
+
 	/* PHY DLL init and coarse lock (exact Mini210s 512 MiB DDR2 sequence) */
 	writel(0x00101008, dmc0 + 0x18);
 	writel(0x00000086, dmc0 + 0x1c);

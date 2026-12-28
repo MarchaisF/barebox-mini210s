@@ -67,8 +67,8 @@
 +disk_parts=
 \ No newline at end of file
 --- a/arch/arm/boards/friendlyarm-mini210s/lowlevel.c	1970-01-01 01:00:00.000000000 +0100
-+++ b/arch/arm/boards/friendlyarm-mini210s/lowlevel.c	2026-12-27 11:13:36.893907197 +0100
-@@ -0,0 +1,170 @@
++++ b/arch/arm/boards/friendlyarm-mini210s/lowlevel.c	2026-12-28 00:34:36.271843716 +0100
+@@ -0,0 +1,178 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +
 +#include <config.h>
@@ -165,6 +165,14 @@
 +	void __iomem *dmc0 = IOMEM(S5P_DMC0_BASE);
 +	uint32_t lock;
 +	int i;
++
++	/* Set DDR2 pin drive strength (MP1_0..8DRV and MP2_0..8DRV) to max 4x */
++	for (i = 0x3cc; i <= 0x4ac; i += 0x20)
++		writel(0x0000ffff, IOMEM(S3C_GPIO_BASE + i));
++	writel(0x00003fff, IOMEM(S3C_GPIO_BASE + 0x4cc));
++	for (i = 0x4ec; i <= 0x5cc; i += 0x20)
++		writel(0x0000ffff, IOMEM(S3C_GPIO_BASE + i));
++	writel(0x00003fff, IOMEM(S3C_GPIO_BASE + 0x5ec));
 +
 +	/* PHY DLL init and coarse lock (exact Mini210s 512 MiB DDR2 sequence) */
 +	writel(0x00101008, dmc0 + 0x18);
