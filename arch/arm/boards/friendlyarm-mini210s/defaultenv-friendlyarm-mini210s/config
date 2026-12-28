@@ -12,9 +12,9 @@ rootfsimage=root-mini210s.ubifs
 kernel_part=disk0.2
 rootfs_part_linux_dev=mmcblk0p4
 
-global.bootm.boot_atag=true
-bootargs="console=ttySAC0,115200 init=/linuxrc"
-autoboot_timeout=
+global.bootm.boot_atag=0
+bootargs="console=tty0 console=ttySAC0,115200 ubi.mtd=4 root=ubi0:rootfs rootfstype=ubifs rw"
+autoboot_timeout=3
 
 nand_device=s5pv210-nand
 nand_parts=
